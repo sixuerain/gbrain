@@ -13,9 +13,10 @@ import type { BrainEngine } from './engine.ts';
 import type { TimelineBatchInput } from './engine.ts';
 import { buildGazetteer, findMentionedEntities, type Gazetteer } from './by-mention.ts';
 import { isCrossSourceLinksEnabled } from './link-extraction.ts';
+import { sourceIsOwnerOnly } from './access/owner-only.ts';
 import { computeEffectiveDate } from './effective-date.ts';
 import { parseFrontmatter } from './backfill-effective-date.ts';
-import { isPrivatePage } from './search/private-visibility.ts';
+import { folderRestrictedSql, isDerivationPrivate } from './search/private-visibility.ts';
 import { quarantineFilterFragment } from './quarantine.ts';
 import { maintenanceTransaction } from './persistence/attribution.ts';
 import { derivedWriteTrust } from './trust/taint.ts';
@@ -82,6 +83,7 @@ interface MeetingRow {
   updated_at: string | Date;
   compiled_truth: string;
   timeline: string;
+  folder_restricted: boolean;
 }
 
 interface AttendedEdgeRow {
@@ -114,7 +116,8 @@ export async function extractTimelineFromMeetings(
   const meetingParams = opts.sourceIdFilter ? [opts.sourceIdFilter] : [];
   const meetings = await engine.executeRaw<MeetingRow>(
     `SELECT id, trust_tier, slug, source_id, title, effective_date, frontmatter, import_filename,
-            created_at, updated_at, compiled_truth, COALESCE(timeline, '') AS timeline
+            created_at, updated_at, compiled_truth, COALESCE(timeline, '') AS timeline,
+            ${folderRestrictedSql('pages')} AS folder_restricted
        FROM pages
       WHERE ${MEETING_PAGE_PREDICATE}
         AND deleted_at IS NULL
@@ -158,6 +161,9 @@ export async function extractTimelineFromMeetings(
   // with attendee edges. Each (meeting, entity) produces ONE timeline row.
   const gazetteer = opts.gazetteer ?? await buildGazetteer(engine);
   const allowCrossSource = await isCrossSourceLinksEnabled(engine);
+  // A meeting in an owner-only source never fans out into another source: reads there check a row's page, and a
+  // timeline row on an open attendee page would carry the meeting's title and date to other callers (GST-3032).
+  const ownerOnlySources = new Map<string, boolean>();
 
   const batch: TimelineBatchInput[] = [];
   // #5575 I2: the rows restate their meeting (no model), so a batch holds one meeting tier and is stamped with it.
@@ -213,7 +219,7 @@ export async function extractTimelineFromMeetings(
     // timelines: the row carries no event_page_id (the (event_page_id, date)
     // unique index allows one row per event, not one per attendee), so the
     // remote private-event filter could never hide it. Fail closed: skip.
-    if (isPrivatePage({ frontmatter })) { privateSkipped++; continue; }
+    if (isDerivationPrivate({ frontmatter, folder_restricted: meeting.folder_restricted })) { privateSkipped++; continue; }
     // put_page-written pages never get effective_date computed (column stays
     // NULL); derive it exactly as `gbrain backfill effective_date` would —
     // same filename recipe (import_filename, else the slug tail) — so a later
@@ -254,9 +260,11 @@ export async function extractTimelineFromMeetings(
     // only under `link_resolution.cross_source` — the same gate the mention
     // lane below applies (the edge fetch above is brain-wide, not scoped).
     const attendees = attendeesByMeeting.get(meetingKey) ?? [];
+    if (allowCrossSource && !ownerOnlySources.has(meeting.source_id)) ownerOnlySources.set(meeting.source_id, await sourceIsOwnerOnly(engine, meeting.source_id));
+    const crossSource = allowCrossSource && !ownerOnlySources.get(meeting.source_id);
     const targets = new Map<string, { slug: string; source_id: string }>();
     for (const e of attendees) {
-      if (!allowCrossSource && e.attendee_source_id !== meeting.source_id) continue;
+      if (!crossSource && e.attendee_source_id !== meeting.source_id) continue;
       targets.set(`${e.attendee_source_id}::${e.attendee_slug}`, {
         slug: e.attendee_slug,
         source_id: e.attendee_source_id,
@@ -272,7 +280,7 @@ export async function extractTimelineFromMeetings(
       const mentions = findMentionedEntities(body, gazetteer, {
         fromSlug: meeting.slug,
         fromSourceId: meeting.source_id,
-        allowCrossSource,
+        allowCrossSource: crossSource,
       });
       for (const m of mentions) {
         targets.set(`${m.source_id}::${m.slug}`, {
@@ -464,12 +472,12 @@ export async function prepareMeetingTimeline(engine: BrainEngine, row: WriteRequ
   return { observedRevision: snapshot.revision, noop: true,
     validate: async tx => { await authorizeWrite(tx, row.authority, 'submit_job', row.slug); },
     apply: async tx => {
-      const meetings = new Map((await tx.executeRaw<{ id: number; slug: string; title: string; trust_tier: string | null; frontmatter: unknown }>(
-        `SELECT id, slug, title, trust_tier, frontmatter FROM pages WHERE id = ANY($1::int[]) AND deleted_at IS NULL AND ${MEETING_PAGE_PREDICATE}`,
+      const meetings = new Map((await tx.executeRaw<{ id: number; slug: string; title: string; trust_tier: string | null; frontmatter: unknown; folder_restricted: boolean }>(
+        `SELECT id, slug, title, trust_tier, frontmatter, ${folderRestrictedSql('pages')} AS folder_restricted FROM pages WHERE id = ANY($1::int[]) AND deleted_at IS NULL AND ${MEETING_PAGE_PREDICATE}`,
         [[...new Set(queued.map(r => r.meeting_id))]])).map(m => [Number(m.id), m]));
       const current = queued.filter(r => {
         const meeting = meetings.get(r.meeting_id);
-        return meeting && !isPrivatePage({ frontmatter: parseFrontmatter(meeting.frontmatter) })
+        return meeting && !isDerivationPrivate({ frontmatter: parseFrontmatter(meeting.frontmatter), folder_restricted: meeting.folder_restricted })
           && r.source === `${MEETING_SOURCE_PREFIX}${meeting.slug}` && r.summary === `Discussed in ${meeting.title}`;
       });
       const tiers = new Map([...meetings.values()].map(m => [Number(m.id), m.trust_tier]));

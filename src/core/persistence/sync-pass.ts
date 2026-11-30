@@ -14,16 +14,17 @@
  * READ ONLY` transaction and `I⋈P` is one set-based statement read through a cursor; PGLite admits one transaction at a
  * time, so there they run as bounded statements of at most 2,000 rows with writers between them.
  */
-import { realpathSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
 import { relative, sep } from 'node:path';
 import type { BrainEngine } from '../engine.ts';
 import { hardenedGitStream, hardenedStreamComplete, NulRecordSplitter } from '../hardened-git.ts';
-import { matchesAnyGlob, isSyncable } from '../sync.ts';
+import { matchesAnyGlob, isSyncable, readMetafilePagesMode } from '../sync.ts';
+import { levelMetafilePages } from '../sync-metafile-pages.ts';
 import { isReservedSkillBundlePath } from '../skill-reserved-paths.ts';
 import { resolveSlugRootMode } from '../sync-anchor.ts';
 import { resolveSlugForPath } from '../sync.ts';
 import { join } from 'node:path';
-import { isKeepDbSlug, loadStorageConfig } from '../storage-config.ts';
+import { dbOnlyVerdict, hasUnresolvedDbOnlyDeclaration, isDeclaredDbOnlySlug, isKeepDbSlug, loadStorageConfig } from '../storage-config.ts';
 import { loadActivePackForEngine } from '../schema-pack/engine-resolution.ts';
 import { currentCompanyBrainSync, getCompanyBrainProfile } from '../company-brain/profile.ts';
 import { sha256 } from './digest.ts';
@@ -31,25 +32,33 @@ import { sourceMirrorReadOnly } from './mirror-read-only.ts';
 import { colonFileRefusal, COLON_REFUSAL_MESSAGES, readSyncFile, resolveManagedSyncContext, syncExcludePatterns, syncGitAsync, type ManagedSyncContext, type SyncFileRefusal } from './sync-discovery.ts';
 import { isWindowsColonTarget } from './native-file-target.ts';
 import { confirmedSyncDelta } from '../sync-rename-identity.ts';
-import { holdBasisMoved, holdRescreenDue, readGitHoldRetryPaths, readGitSourceHolds, SYNC_IMPORT_PROVENANCE_OP, syncImportParser, syncImportParsers,
+import { FILE_DRIFT_VERSION, fileDriftSide, holdBasisMoved, holdRescreenDue, type DeletionCandidate, readGitHoldRetryPaths, readGitSourceHolds, SYNC_IMPORT_PROVENANCE_OP, syncImportParser, syncImportParsers,
   type GitHoldRecord, type SyncImportParser, type SyncImportProvenance } from './sync-holds.ts';
 import { movedDriftHolds, sameParser } from './sync-prescreen.ts';
-import { sameSyncOrigin, selectOriginClaimant, syncOriginPath } from './sync-origin.ts';
-import { hashWorkingLevel, probeDirtiness, readBlobs, readIndexDelta, readIndexLevel, readTreeLevel, workingChanged, type GitIndexEntry, type GitTreeEntry, type WorkingStatCache } from './sync-git-stream.ts';
+import { sameSyncOrigin, selectOriginClaimant, syncOriginPath, type SyncOriginScope } from './sync-origin.ts';
+import { hashWorkingLevel, probeDirtiness, readBlobs, readIndexDelta, readIndexLevel, readTreeLevel, workingChanged, workingStatKey, type GitIndexEntry, type GitTreeEntry, type WorkingStatCache } from './sync-git-stream.ts';
+import { readOriginEvidence } from './sync-origin-evidence.ts';
+import { levelReuseVerify, readTreeLevelReusing, reportLevelReuseCheck, type TreeReuse } from './sync-tree-reuse.ts';
 import { classifySyncPath, syncPassKind, type SyncClassified, type SyncIdleBlocker, type SyncPathState } from './sync-classify.ts';
 import { buildConvergenceReceipt, readOnlySameContentScreen, type ConvergenceReceipt, type ConvergenceScreen } from './sync-convergence.ts';
 import { readManagedMode } from './ownership.ts';
 import { MANAGED_SYNC_PASS_OP, SYNC_ORIGIN_DELETED_OP, type SyncSelection } from './sync-pass-row.ts';
 import { faultPoint } from './fault-points.ts';
-import { filterYielding, loopYield, sortYielding, turnYield, type LoopYield } from './sync-yield.ts';
+import { MARKDOWN_CHUNKER_VERSION } from '../chunkers/recursive.ts';
+import { filterYielding, loopYield, progressYield, sortYielding, turnYield, whileActive, type LoopYield } from './sync-yield.ts';
 import { countsMatch, proveConfirm, readLevelMark, type ConfirmProof, type LevelMark } from './sync-pass-confirm.ts';
 import { domainCache, levelDomain, narrowedWalk, walkAttestations, type LevelDomainCache } from './sync-pass-narrow.ts';
+import { syncDeleteOrigin } from './sync-delete-tombstones.ts';
+import { removalPendingField, type RemovalPending } from './sync-removal-pending.ts';
 
 export { MANAGED_SYNC_PASS_OP, SYNC_ORIGIN_DELETED_OP };
 
 /** What a live pass feeds the level read (sync-pass-run.ts): its episode, the retry paths it already re-screened, and its selection. */
 export interface PassLevelInput {
-  /** The open episode's `full_id`: a live page whose record carries another is `episodeUnsatisfied`. Null: no full obligation. */
+  /**
+   * The open episode's `full_id`: a live page whose record carries another is `episodeUnsatisfied` (a current one satisfies it
+   * in place, sync-classify.ts `inPlace`, and keeps its record). Null: no full obligation.
+   */
   episodeFullId: string | null;
   /** Hold paths (source-relative) whose retry row this pass already re-screened: no longer `retried` in its later rounds. */
   retryConsumed?: ReadonlySet<string>;
@@ -68,11 +77,31 @@ export interface PassLevelInput {
   slugMode?: 'git-root' | 'source-root';
   /** The pass's own cache (it dies with the pass): the eligible tree of the commit and selection its last round read. */
   cache?: PassLevelCache;
+  /** `sync.level_reuse` (read once per pass): the round may patch the `T` listing the last pass of this process kept (sync-tree-reuse.ts). */
+  levelReuse?: boolean;
   /** The pass's id: a round after the first reuses the cached `I⋈P` when its writes are all the database changed (sync-pass-confirm.ts). */
   passId?: string;
   /** The pages whose import record the pass's previous round wrote (sync-pass-apply.ts `recorded`). */
   recorded?: ReadonlySet<number>;
+  /** GST-3534: the commit to read instead of HEAD (a confirm read of an older round's commit); the mode is still decided by HEAD. */
+  at?: string;
+  /** #7355: called while the read works (its loops' pauses, at most once a second, and the origin history walk), so the drain sees progress before the first commit. */
+  onProgress?: () => void;
+  /** Throws once the pass must stop (a job deadline, a lost drain lease): checked at the read's pauses and while its origin history walk runs. */
+  assertActive?: () => void;
+  /** The conversion apply's strict passes (SyncOpts.conversionBinding, persistence/git-conversion.ts): the only Git verdicts that may replace a database version. */
+  conversion?: ConversionBinding;
 }
+
+/**
+ * PR A admission binding: the paths (source-root relative) whose database version the conversion plan approved Git
+ * replacing, each with the page, revision and committed blob (null for a deletion; unset when any blob will do, as for a
+ * page the apply itself adopted) it approved. In a pass that carries
+ * it, any other Git verdict that would replace a database version (`gitWins`), or one whose page, revision or blob
+ * moved since the plan, is reclassified as the drift (or held deletion) a mixed pass gives it, so the pass holds the
+ * path instead of overwriting the page; `reclassified` collects those paths for the apply.
+ */
+export interface ConversionBinding { expect: ReadonlyMap<string, { id: string; revision: string | null; blob?: string | null }>; reclassified: Set<string> }
 /** PGLite's keyset page size (design v3.2 §2.1). */
 const PGLITE_KEYSET_ROWS = 2_000;
 /**
@@ -90,8 +119,11 @@ const SYNC_WRITE_KINDS = ['managed_sync_import', 'managed_sync_delete'];
 /** What one pass reuses between its rounds: a commit's tree never changes, so the next round at the same commit and selection reads it from here. */
 export interface PassLevelCache {
   tree?: { key: string; tree: Map<string, GitTreeEntry>; colon: string[] };
-  /** The last committed-mode round's `I⋈P` and its mark (S1), keyed by source, incarnation, worktree, HEAD and expected parser. */
-  pages?: { key: string; mark: LevelMark; table: PageTable };
+  /**
+   * The last committed-mode round's `I⋈P` and its mark (S1), keyed by source, incarnation, worktree, HEAD and expected parser;
+   * `across`: the last pass's, kept by its process (sync-tree-reuse.ts), keyed without HEAD (`acrossKey`).
+   */
+  pages?: { key: string; acrossKey: string; mark: LevelMark; table: PageTable; across?: true };
   /** The last committed-mode round's classified paths, keyed by every level-wide input the classifier reads (`classifiedKey`). */
   classified?: { key: string; treeKey: string; paths: ShadowPath[] };
   /** The last committed-mode round's origin domain, which a taken confirm round at its tree patches (sync-pass-narrow.ts). */
@@ -245,6 +277,8 @@ function levelReader(mode: 'committed' | 'working', tree: Map<string, GitTreeEnt
 export interface ShadowLevel {
   sourceId: string; incarnation: string; root: string; gitRoot: string; scope: string; slugMode: 'git-root' | 'source-root';
   mode: 'committed' | 'working'; head: string; baselineCommit: string | null; full: boolean;
+  /** G3: the source is strict (`config.canonical = "git"`): the level is the commit alone and Git wins (sync-classify.ts). */
+  strict: boolean;
   kind: 'idle' | 'hold_only' | 'full'; kindBlockers: SyncIdleBlocker[];
   paths: ShadowPath[];
   /** The schema pack in effect (the pass's `pack` fingerprint) and the selection the level read (design §6). */
@@ -256,6 +290,13 @@ export interface ShadowLevel {
   heldRenames: Array<{ path: string; rename: { sourcePath: string; slug: string; pageId: number; revision: string } }>;
   /** Holds on paths outside the level's domain (no file at L, no page, or no longer eligible): the stamp releases them, as discovery did (#6278 B7). */
   releasableHolds: string[];
+  /**
+   * GBRA-133: deleted-side `file_drift` and `concurrent_write` holds whose file is gone from `L` and the disk. The stamp releases each whose page is
+   * no longer live (`settledDeletionHolds`): a soft delete, a purge or the file's removal decided it.
+   */
+  deletionCandidates: DeletionCandidate[];
+  /** LC-1: committed-mode paths settled only because a delete's removal is not committed yet (sync-removal-pending.ts). */
+  removalPending?: RemovalPending;
   /** Working mode: the stat cache this round's rehash left (`hashWorkingLevel`); the stamp's round is the one a pass remembers. */
   workingCache: WorkingStatCache | null;
   /** Live file-backed pages whose origin is eligible: the mass-delete valve's denominator (#2828). */
@@ -265,11 +306,15 @@ export interface ShadowLevel {
   timings_ms: Record<string, number>;
   statements: number;
   /** A round after a pass's first: whether it reused the previous round's `I⋈P` (`rows` re-read), or why it read it whole. */
-  confirm?: { taken: boolean; reason: string | null; rows: number;
+  confirm?: { taken: boolean; reason: string | null; rows: number; across?: true;
     /** A taken confirm round: `taken` when it patched the previous round's domain and classification, else why it built them whole. */
     narrow?: string };
   /** A taken confirm round: the paths whose previous-round classification it kept (`reusableMatched`). */
   reused?: number;
+  /** How a round that listed `T` got it (sync-tree-reuse.ts): read whole, the last pass's listing at the same commit, or that listing patched. */
+  treeReuse?: TreeReuse;
+  /** GST-3534: the source's open writes and pending Git effects the round's snapshot saw, on any path. */
+  openWrites: number;
 }
 
 /** A page of the source with the import-record fields the classifier reads; `arm1` / `attested_hash` (`A`) are filled for the pages that need a proof. */
@@ -287,7 +332,7 @@ const recordOids = (record: PageRow['record'], level?: string | null): string[] 
 const recordNames = (record: PageRow['record'], oid: string | null): boolean => !!record && typeof oid === 'string' && oid.length > 0
   && (record.blob_oid === oid || record.disk_blob_oid === oid);
 
-const PAGE_DELETED = 1, PAGE_RECORD = 2, PAGE_REVISION_NULL = 4, PAGE_PARSER_EXPECTED = 8, PAGE_WORKING = 16, PAGE_WORKING_TRUE = 32;
+const PAGE_DELETED = 1, PAGE_RECORD = 2, PAGE_REVISION_NULL = 4, PAGE_PARSER_EXPECTED = 8, PAGE_WORKING = 16, PAGE_WORKING_TRUE = 32, PAGE_DERIVED_CURRENT = 64, PAGE_SYNC_DELETED = 128;
 
 /**
  * `I⋈P` as columns, one slot per page, instead of a `PageRow` and a record object per page (about 200 B a page at 600k). A
@@ -303,6 +348,10 @@ export class PageTable {
   get length(): number { return this.id.length; }
   deleted(i: number): boolean { return (this.bits[i]! & PAGE_DELETED) !== 0; }
   hasRecord(i: number): boolean { return (this.bits[i]! & PAGE_RECORD) !== 0; }
+  /** `SyncPathState.derivedCurrent`: the page's chunks, text projection and contextual mode are current (`readPages`). */
+  derivedCurrent(i: number): boolean { return (this.bits[i]! & PAGE_DERIVED_CURRENT) !== 0; }
+  /** `SyncPathState.page.syncDeleted`: a tombstone a managed sync deletion made (sync-delete-tombstones.ts), still open. */
+  syncDeleted(i: number): boolean { return (this.bits[i]! & PAGE_SYNC_DELETED) !== 0; }
   /** The record's fields `row(i).record` would carry (undefined without a record), read without building it: the classifier's per-path reads. */
   diskBlobOidOf(i: number): string | null | undefined { return !this.hasRecord(i) ? undefined : this.diskBlobOid.has(i) ? this.diskBlobOid.get(i)! : this.blobOid[i] ?? null; }
   recordRevisionOf(i: number): string | undefined { return !this.hasRecord(i) || this.bits[i]! & PAGE_REVISION_NULL ? undefined : this.recordRevision.get(i) ?? this.revision[i]!; }
@@ -371,7 +420,10 @@ async function readPages(exec: Exec, kind: 'postgres' | 'pglite', sourceId: stri
       c.revision IS NULL AS rec_revision_null,
       NULLIF(c.revision, p.knowledge_revision::text) AS rec_revision,
       CASE WHEN c.parser IS DISTINCT FROM $4::jsonb THEN c.parser::text END AS rec_parser, c.parser = $4::jsonb AS rec_parser_expected,
-      c.full_episode AS rec_full_episode, c.working AS rec_working
+      c.full_episode AS rec_full_episode, c.working AS rec_working,
+      (p.page_kind = 'markdown' AND p.chunker_version = ${MARKDOWN_CHUNKER_VERSION} AND p.body_storage IS DISTINCT FROM 'segmented'
+        AND p.text_projection_revision IS NOT DISTINCT FROM p.knowledge_revision AND p.contextual_retrieval_mode IS NOT NULL) AS derived_current,
+      CASE WHEN p.deleted_at IS NOT NULL THEN ${syncDeleteOrigin('p')} ELSE false END AS sync_deleted
     FROM pages p LEFT JOIN (SELECT fingerprint, completed_keys->0->>'origin' AS origin, completed_keys->0->>'blob_oid' AS blob_oid,
         completed_keys->0->>'disk_blob_oid' AS disk_blob_oid, completed_keys->0->>'revision' AS revision,
         completed_keys->0->'parser' AS parser, completed_keys->0->>'full_episode' AS full_episode, (completed_keys->0->'working')::text AS working
@@ -379,7 +431,7 @@ async function readPages(exec: Exec, kind: 'postgres' | 'pglite', sourceId: stri
     WHERE p.source_id=$1 AND p.source_path IS NOT NULL`;
   const params = [sourceId, SYNC_IMPORT_PROVENANCE_OP, `${sourceId}:${incarnation}:`, JSON.stringify(expected)];
   type Raw = Omit<PageRow, 'record' | 'arm1' | 'attested_hash'> & { has_record: boolean; rec_origin_same: boolean; rec_origin: string | null; rec_blob_oid: string | null;
-    rec_disk_same: boolean; rec_disk_blob_oid: string | null; rec_revision_null: boolean; rec_revision: string | null; rec_parser: string | null; rec_parser_expected: boolean | null; rec_full_episode: string | null; rec_working: string | null };
+    rec_disk_same: boolean; rec_disk_blob_oid: string | null; rec_revision_null: boolean; rec_revision: string | null; rec_parser: string | null; rec_parser_expected: boolean | null; rec_full_episode: string | null; rec_working: string | null; derived_current: boolean | null; sync_deleted: boolean | null };
   const pages = only?.table ?? new PageTable(expected);
   const parsers = new Map<string, SyncImportProvenance['parser'] | undefined>(), episodes = new Map<string, string>();
   const parserOf = (text: string | null) => {
@@ -392,7 +444,8 @@ async function readPages(exec: Exec, kind: 'postgres' | 'pglite', sourceId: stri
     const working = raw.rec_working === 'true' || raw.rec_working === 'false';
     pages.id[i] = raw.id; pages.slug[i] = raw.slug; pages.sourcePath[i] = raw.source_path; pages.revision[i] = raw.revision; pages.requestId[i] = raw.request_id;
     pages.bits[i] = (raw.deleted ? PAGE_DELETED : 0) | (raw.has_record ? PAGE_RECORD : 0) | (raw.rec_revision_null ? PAGE_REVISION_NULL : 0)
-      | (raw.rec_parser_expected ? PAGE_PARSER_EXPECTED : 0) | (working ? PAGE_WORKING : 0) | (raw.rec_working === 'true' ? PAGE_WORKING_TRUE : 0);
+      | (raw.rec_parser_expected ? PAGE_PARSER_EXPECTED : 0) | (working ? PAGE_WORKING : 0) | (raw.rec_working === 'true' ? PAGE_WORKING_TRUE : 0)
+      | (raw.derived_current ? PAGE_DERIVED_CURRENT : 0) | (raw.deleted && raw.sync_deleted ? PAGE_SYNC_DELETED : 0);
     const episode = raw.has_record ? raw.rec_full_episode : null;
     if (typeof episode === 'string' && !episodes.has(episode)) episodes.set(episode, episode);
     pages.blobOid[i] = raw.has_record ? raw.rec_blob_oid ?? undefined : undefined; pages.fullEpisode[i] = typeof episode === 'string' ? episodes.get(episode)! : episode;
@@ -460,21 +513,28 @@ async function readAttestations(exec: Exec, kind: 'postgres' | 'pglite', sourceI
   for (let i = 0; i < rows.length; i += size) {
     const chunk = rows.slice(i, i + size);
     statements++;
-    const found = await exec.executeRaw<{ page_id: number; arm1: boolean; attested_hash: string | null }>(`SELECT x.page_id,
+    const found = await readRevisionAttestations(exec, sourceId, incarnation, chunk.map(row => ({ pageId: Number(pages.id[row]), requestId: pages.requestId[row] ?? null,
+      revision: pages.revision[row]!, sourcePath: pages.sourcePath[row] ?? null })));
+    for (const hit of found) pages.attested.set(byId.get(Number(hit.page_id))!, { arm1: hit.arm1, hash: hit.attested_hash });
+  }
+  return statements;
+}
+
+/** `A` for one statement's pages, by the request that wrote each page's current revision (see `readAttestations`); a page with no committed request has no row. */
+export async function readRevisionAttestations(exec: Exec, sourceId: string, incarnation: string,
+  rows: ReadonlyArray<{ pageId: number; requestId: string | null; revision: string; sourcePath: string | null }>): Promise<Array<{ page_id: number; arm1: boolean; attested_hash: string | null }>> {
+  return exec.executeRaw<{ page_id: number; arm1: boolean; attested_hash: string | null }>(`SELECT x.page_id,
         (r.intent->>'kind' = ANY($3::text[]) AND r.source_incarnation::text=$2 AND (r.page_id IS NULL OR r.page_id=x.page_id)) AS arm1,
         COALESCE((SELECT e.data->>'expected_hash' FROM persistence_effects e WHERE e.request_id=r.id AND e.kind='git' AND e.revision=x.revision
           AND e.data->>'expected_hash' IS NOT NULL AND (e.data->>'relative_path'=x.source_path OR right(e.data->>'relative_path', length(x.source_path)+1)='/'||x.source_path) LIMIT 1),
           CASE WHEN r.intent->>'kind'='managed_file_import' AND r.intent->>'sourcePath'=x.source_path AND r.intent->>'inputHash'=r.intent->>'targetHash' THEN r.intent->>'targetHash' END) AS attested_hash
       FROM unnest($4::int[], $5::uuid[], $6::uuid[], $7::text[]) AS x(page_id, request_id, revision, source_path)
       JOIN persistence_requests r ON r.id=x.request_id AND r.state='committed' AND r.source_id=$1`,
-      [sourceId, incarnation, SYNC_WRITE_KINDS, chunk.map(row => Number(pages.id[row])), chunk.map(row => pages.requestId[row]), chunk.map(row => pages.revision[row]), chunk.map(row => pages.sourcePath[row])]);
-    for (const hit of found) pages.attested.set(byId.get(Number(hit.page_id))!, { arm1: hit.arm1, hash: hit.attested_hash });
-  }
-  return statements;
+      [sourceId, incarnation, SYNC_WRITE_KINDS, rows.map(row => row.pageId), rows.map(row => row.requestId), rows.map(row => row.revision), rows.map(row => row.sourcePath)]);
 }
 
 /** `U_db`: open requests of the worktree (the `persistence_requests_pending` index) and pending Git effects of the source. */
-async function readOpenWork(exec: Exec, sourceId: string, incarnation: string, worktreeId: string): Promise<{ pageIds: Set<number>; origins: Set<string>; statements: number }> {
+async function readOpenWork(exec: Exec, sourceId: string, incarnation: string, worktreeId: string): Promise<{ pageIds: Set<number>; origins: Set<string>; writes: number; statements: number }> {
   // A write admitted with sync.write_through=false carries no worktree (page-mutations.ts), so the incarnation's
   // worktree-less requests are open work too.
   const [requests, effects] = await Promise.all([exec.executeRaw<{ page_id: number | null; source_path: string | null; path: string | null }>(`SELECT page_id, intent->>'sourcePath' AS source_path, intent->>'path' AS path
@@ -487,20 +547,66 @@ async function readOpenWork(exec: Exec, sourceId: string, incarnation: string, w
   for (const row of [...requests, ...effects]) if (row.page_id != null) pageIds.add(Number(row.page_id));
   for (const row of requests) for (const origin of [row.source_path, row.path]) if (origin && !isWindowsColonTarget(origin)) origins.add(syncOriginPath(origin));
   for (const row of effects) if (row.path && !isWindowsColonTarget(row.path)) origins.add(syncOriginPath(row.path));
-  return { pageIds, origins, statements: 2 };
+  return { pageIds, origins, writes: requests.length + effects.length, statements: 2 };
 }
 
 /** Deletion markers of the incarnation (a primary-key range read); none exist before PR 4b. */
-async function readMarkers(exec: Exec, sourceId: string, incarnation: string): Promise<Map<string, { kind: 'deleted' | 'legacy'; blobOids: string[]; deletion: string | null }>> {
+async function readMarkers(exec: Exec, sourceId: string, incarnation: string): Promise<Map<string, { kind: 'deleted' | 'legacy'; blobOids: string[]; deletion: string | null; slug: string | null; pageId: number | null }>> {
   const prefix = `${sourceId}:${incarnation}:`;
   // `starts_with`, not a range: under a linguistic collation (en_US) a `< prefix || U+FFFF` bound matches nothing.
-  const rows = await exec.executeRaw<{ fingerprint: string; value: { kind?: string; blob_oids?: unknown; deletion?: unknown } | null }>(
+  const rows = await exec.executeRaw<{ fingerprint: string; value: { kind?: string; blob_oids?: unknown; deletion?: unknown; slug?: unknown; page_id?: unknown } | null }>(
     'SELECT fingerprint, completed_keys->0 AS value FROM op_checkpoints WHERE op=$1 AND starts_with(fingerprint, $2)',
     [SYNC_ORIGIN_DELETED_OP, prefix]);
   return new Map(rows.filter(row => !isWindowsColonTarget(row.fingerprint.slice(prefix.length))).map(row => [syncOriginPath(row.fingerprint.slice(prefix.length)), {
     kind: row.value?.kind === 'legacy' ? 'legacy' as const : 'deleted' as const,
     blobOids: Array.isArray(row.value?.blob_oids) ? (row.value!.blob_oids as unknown[]).filter((oid): oid is string => typeof oid === 'string') : [],
-    deletion: typeof row.value?.deletion === 'string' ? row.value.deletion : null }]));
+    deletion: typeof row.value?.deletion === 'string' ? row.value.deletion : null,
+    slug: typeof row.value?.slug === 'string' ? row.value.slug : null, pageId: Number.isSafeInteger(row.value?.page_id) ? row.value!.page_id as number : null }]));
+}
+
+/**
+ * LC-1: the paths `readFileRemovingDeletes` is asked about, read for them alone: a deleted page (or a deletion marker with
+ * no page row) whose path holds a file again. A deleted page with no file, or no deleted page, reads none.
+ */
+async function readRemovedFiles(exec: Exec, sourceId: string, input: { pages: PageTable; byOrigin: ReadonlyMap<string, number>;
+  markers: ReadonlyMap<string, { kind: 'deleted' | 'legacy'; slug: string | null; pageId: number | null }>; gitPathOf: (origin: string) => string; filed: (path: string) => boolean }): Promise<Set<string>> {
+  const { pages, byOrigin } = input, asks: Array<{ path: string; slug: string; pageId: number }> = [];
+  for (const [path, at] of byOrigin) if (pages.deleted(at) && input.filed(path)) asks.push({ path, slug: pages.slug[at]!, pageId: Number(pages.id[at]) });
+  for (const [origin, marker] of input.markers) {
+    const path = input.gitPathOf(origin);
+    if (marker.kind === 'deleted' && marker.slug && marker.pageId !== null && !byOrigin.has(path) && input.filed(path)) asks.push({ path, slug: marker.slug, pageId: marker.pageId });
+  }
+  return asks.length ? readFileRemovingDeletes(exec, sourceId, asks) : new Set<string>();
+}
+
+/**
+ * LC-1 (decision E1): the paths whose deleted page (by slug and page id) a person's delete removed the file of. The
+ * evidence is the newest committed `delete_page` of the page that is neither a retention purge (`gbrain pages purge-deleted`,
+ * the autopilot purge phase) nor a no-op repeat of a delete (`outcome.noop`, a page already deleted): it wrote the removal (`outcome.write_through.written`), it is not an owner purge, and no
+ * committed `restore_page` or `put_page` (a consented `repair file-drift --prefer file` restores through `put_page`) brought
+ * the page back after it (a no-op or a `put_page` deduplicated onto another page brings nothing back). So a later delete that left the file (`sync.write_through=false`) is the evidence, not an older
+ * removal a repair already undid. An owner purge tombstones the content source-wide, so its bytes can never be saved again
+ * and its path keeps settling `deleted_same`. Retention and owner purge are read from the receipt's outcome (`status`,
+ * `retention`), which receipt compaction keeps; the intent it clears is read only while it is there. One indexed read
+ * (`persistence_requests_slug_sequence`) per chunk of such paths.
+ */
+export async function readFileRemovingDeletes(exec: Exec, sourceId: string, asks: ReadonlyArray<{ path: string; slug: string; pageId: number }>): Promise<Set<string>> {
+  const found = new Set<string>();
+  for (let i = 0; i < asks.length; i += 5_000) {
+    const chunk = asks.slice(i, i + 5_000);
+    const rows = await exec.executeRaw<{ path: string }>(`SELECT x.path FROM unnest($2::text[], $3::text[], $4::int[]) AS x(path, slug, page_id)
+      CROSS JOIN LATERAL (SELECT r.sequence, r.outcome FROM persistence_requests r WHERE r.source_id=$1 AND r.slug=x.slug AND r.state='committed'
+          AND r.operation='delete_page' AND (r.page_id IS NULL OR r.page_id=x.page_id) AND r.outcome->>'noop' IS DISTINCT FROM 'true'
+          AND r.outcome->>'retention' IS DISTINCT FROM 'true' AND (r.intent IS NULL OR r.intent->>'retention' IS DISTINCT FROM 'true')
+        ORDER BY r.sequence DESC LIMIT 1) d
+      WHERE d.outcome->'write_through'->>'written'='true' AND d.outcome->>'status' IS DISTINCT FROM 'purged'
+        AND NOT EXISTS (SELECT 1 FROM persistence_requests l WHERE l.source_id=$1 AND l.slug=x.slug AND l.sequence>d.sequence
+          AND l.state='committed' AND l.operation IN ('restore_page','put_page') AND (l.page_id IS NULL OR l.page_id=x.page_id)
+          AND l.outcome->>'noop' IS DISTINCT FROM 'true' AND l.outcome->>'status' IS DISTINCT FROM 'duplicate')`,
+      [sourceId, chunk.map(ask => ask.path), chunk.map(ask => ask.slug), chunk.map(ask => ask.pageId)]);
+    for (const row of rows) found.add(row.path);
+  }
+  return found;
 }
 
 /**
@@ -524,7 +630,7 @@ async function readPassRow(exec: Exec, sourceId: string, incarnation: string): P
 }
 
 /** HEAD's commit and whether HEAD is detached (master's rule, sync-discovery.ts: a detached HEAD forces working mode). */
-async function readLevelHead(gitRoot: string, sourceId: string): Promise<{ head: string; detached: boolean }> {
+export async function readLevelHead(gitRoot: string, sourceId: string): Promise<{ head: string; detached: boolean }> {
   const abbrev = syncGitAsync(gitRoot, ['rev-parse', '--abbrev-ref', 'HEAD']);
   abbrev.catch(() => undefined);
   const head = await revParse(gitRoot, 'HEAD');
@@ -564,6 +670,41 @@ async function readUntracked(gitRoot: string, scope: string): Promise<string[]> 
 
 const timer = () => { const started = performance.now(); return () => Math.round((performance.now() - started) * 10) / 10; };
 
+/** #7130: an absent file is deletion evidence only when Git once committed it (sync-origin-evidence.ts); read for those paths alone. */
+async function reclassifyByOrigin(gitRoot: string, tips: Array<string | null | undefined>, paths: ShadowPath[], step: LoopYield, strict: boolean, pass?: PassLevelInput): Promise<boolean> {
+  const absent = await filterYielding(paths, entry => (entry.result.cls === 'delete' || entry.result.cls === 'delete_drift') && entry.state.originEvidence === undefined, step);
+  if (!absent.length) return false;
+  // A stopped pass leaves the shared walk running: the next pass joins it, or reads the history it cached.
+  pass?.assertActive?.();
+  const evidence = await whileActive(readOriginEvidence(gitRoot, tips, absent.map(entry => entry.path), { onCommit: pass?.onProgress }), pass?.assertActive);
+  for (const entry of absent) {
+    const state = { ...entry.state, originEvidence: evidence.get(entry.path) ?? 'unknown' as const };
+    Object.assign(entry, { state, result: classifySyncPath(state, { strict }) });
+  }
+  return true;
+}
+
+/**
+ * GBRA-133: the deleted-side `file_drift` holds and the `concurrent_write` holds (#8751) whose file is gone (`gone`, on the
+ * Git path); the stamp releases those whose page is no longer live, where both sides agree the path is deleted.
+ */
+/**
+ * Whether the pass releases a held path: one outside the sync domain, a `storage_invalid` hold once gbrain.yml's storage
+ * loads and resolves its folder (#8007), and (GST-2568) a live page whose file is gone once gbrain.yml declares its folder
+ * database-only, which is no drift.
+ */
+function releasableHold(hold: GitHoldRecord, inDomain: boolean, dbOnlyUnknown: boolean, storage: Parameters<typeof dbOnlyVerdict>[1]): boolean {
+  if (!inDomain) return true;
+  if (dbOnlyUnknown || hold.code !== 'file_drift') return false;
+  if (hold.meta.reason === 'storage_invalid') return !hold.slug || dbOnlyVerdict(hold.slug, storage) !== 'unknown';
+  return hold.meta.state === 'file_gone' && !!hold.slug && dbOnlyVerdict(hold.slug, storage) === true;
+}
+
+function deletionCandidates(holds: readonly GitHoldRecord[], gone: (path: string) => boolean, toGit: (path: string) => string): DeletionCandidate[] {
+  return holds.filter(hold => (hold.code === 'concurrent_write' || hold.code === 'file_drift' && fileDriftSide(hold.meta) === 'deleted') && gone(toGit(hold.path)))
+    .map(hold => ({ path: hold.path, page_id: hold.page_id ?? null, slug: hold.slug ?? null }));
+}
+
 /**
  * The shadow level of a managed source: every path classified, nothing written. Null for a company-brain source, which
  * keeps its frozen manifest (design v3.2 §3.6).
@@ -582,12 +723,13 @@ export async function readShadowLevel(engine: BrainEngine, input: { sourceId: st
   const settings = await readLevelSettings(engine, context, scope, input);
   timings.setup = t();
   if (!settings) return null;
-  const { slugMode, exclude, pack, mirror, strategy, includeHidden, keepDbPrefixes, workingConfig } = settings;
+  const { slugMode, exclude, pack, mirror, strategy, includeHidden, keepDbPrefixes, storage, dbOnlyUnknown, workingConfig, metafilePages, strict } = settings;
   const sourceRelative = (gitPath: string) => (scope ? gitPath.slice(scope.length + 1) : gitPath);
+  let metafilePage: (gitPath: string) => boolean = () => false;
   // Eligibility of a path outside the cached tree (every path of the tree is eligible); origins validate per call: a
   // 600k-path level keeps no per-path memo of either.
   const selected = (gitPath: string) => (!scope || gitPath.startsWith(`${scope}/`)) && !matchesAnyGlob(sourceRelative(gitPath), exclude)
-    && !isReservedSkillBundlePath(slugMode === 'source-root' ? sourceRelative(gitPath) : gitPath) && isSyncable(gitPath, { strategy: strategy as 'markdown', includeHidden });
+    && !isReservedSkillBundlePath(slugMode === 'source-root' ? sourceRelative(gitPath) : gitPath) && isSyncable(gitPath, { strategy: strategy as 'markdown', includeHidden, metafilePage });
   // #5032: a Windows-unstorable ':' path, and the other side of a rename touching one, take no part in the level.
   let colonRefused = new Set<string>();
   const eligible = (gitPath: string) => selected(gitPath) && !isWindowsColonTarget(gitPath) && !colonRefused.has(gitPath);
@@ -597,37 +739,33 @@ export async function readShadowLevel(engine: BrainEngine, input: { sourceId: st
   // #5610: a source-root page whose stored origin is the legacy Git-root spelling (`<scope>/<origin>`) names `<origin>`, by
   // the one rule discovery and preparation use (sameSyncOrigin; it refuses an origin that could name two files).
   const originScope = { sourceId, root, scope, slugMode };
-  const pageOrigin = (sourcePath: string, slug: string): string => {
-    const recorded = originPath(sourcePath);
-    if (slugMode !== 'source-root' || !scope || !recorded.startsWith(`${scope}/`)) return recorded;
-    const stripped = recorded.slice(scope.length + 1);
-    return sameSyncOrigin(recorded, stripped, originScope, slug) ? stripped : recorded;
-  };
-  const step = turnYield();
+  const pageOrigin = (sourcePath: string, slug: string): string => scopedPageOrigin(originPath(sourcePath), slug, originScope);
+  const step = progressYield(turnYield(), { onProgress: input.pass?.onProgress, assertActive: input.pass?.assertActive });
 
   t = timer();
-  const { head, detached } = await readLevelHead(gitRoot, sourceId);
-  const working = detached || (input.workingTree ?? workingConfig === 'true');
+  const current = await readLevelHead(gitRoot, sourceId), head = input.pass?.at ?? current.head, detached = current.detached;
+  // G3: a strict source's level is its commit, a detached HEAD's too; the working tree never enters it.
+  const working = !strict && (detached || (input.workingTree ?? workingConfig === 'true'));
   const mode: 'committed' | 'working' = working ? 'working' : 'committed';
   timings.rev_parse = t();
+  const levelMetafiles = levelMetafilePages(metafilePages, gitRoot, [head, context.source.last_commit], working ? nativeGitRoot : null, scope);
+  metafilePage = levelMetafiles.metafilePage;
 
   // A commit's tree never changes: the pass's next round at the same commit and selection reuses the eligible tree.
-  const treeKey = JSON.stringify([gitRoot, head, scope, slugMode, strategy, exclude, includeHidden]);
+  const treeKey = JSON.stringify([gitRoot, head, scope, slugMode, strategy, exclude, includeHidden, metafilePages, mode]);
   const cache = input.pass?.cache;
   // The previous round's classification leaves the cache before anything can fail (only a complete round's is stored).
   let priorClassified = cache?.classified?.treeKey === treeKey ? cache.classified : undefined;
   const priorDomain = cache?.domain;
   if (cache) { cache.classified = undefined; cache.domain = undefined; }
+  let treeReuse: TreeReuse | undefined;
   // The tree's ':' paths (#5032) are kept apart: they are refused, never part of the level.
   const eligibleTree = async (): Promise<{ tree: Map<string, GitTreeEntry>; colon: string[] }> => {
     if (cache?.tree?.key === treeKey) return cache.tree;
     if (cache) cache.tree = undefined;
-    const tree = new Map<string, GitTreeEntry>(), colon: string[] = [];
-    for (const [path, entry] of await readTreeLevel(gitRoot, head, scope, step)) {
-      if (isWindowsColonTarget(path)) colon.push(path);
-      else if (eligible(path)) tree.set(path, entry);
-      if (step.due()) await step.pause();
-    }
+    const { tree, colon, reuse } = await eligibleListing(gitRoot, head, scope, { key: [sourceId, incarnation], canonical: strict ? 'git' : 'mixed', allowed: input.pass?.levelReuse === true, step, eligible,
+      prime: listing => levelMetafiles.primeTree(listing) });
+    treeReuse = reuse;
     if (cache) cache.tree = { key: treeKey, tree, colon };
     return { tree, colon };
   };
@@ -696,7 +834,7 @@ export async function readShadowLevel(engine: BrainEngine, input: { sourceId: st
     return { baseline: !deleted && revision == null && level !== null && !names && inLevel(path),
       unproven: pages.requestId[i] !== null && (deleted || level === null || !names || revision == null || String(revision) !== pages.revision[i]) };
   }, step);
-  const attestationStatements = unproven.length ? await readAttestations(engine, engineKind, sourceId, incarnation, pages, unproven) : 0;
+  const attestationStatements = unproven.length ? await readAttestations(engine, engineKind, sourceId, incarnation, pages, unproven) : 0, removedFile = await readRemovedFiles(engine, sourceId, { pages, byOrigin, markers, gitPathOf, filed: path => levelOf(path, probes.get(path)) !== null });
   timings.A = t();
 
   const baselineCommit = (context.source.last_commit && await revParse(gitRoot, context.source.last_commit)) || null;
@@ -746,17 +884,17 @@ export async function readShadowLevel(engine: BrainEngine, input: { sourceId: st
     const needsBaseline = live && recordRevision == null && level !== null && !recordBlobOids.includes(level);
     const state: SyncPathState = {
       mode, tree: committed?.oid ?? null, level, present: presentNow, dirty, diskOid: probe?.rawOid ?? null,
-      page: row ? { live, revision: pages.revision[at!]!, originMatches: record && originPath(pages.origin.get(at!) ?? pages.sourcePath[at!]!) === pageOrigin(pages.sourcePath[at!]!, pages.slug[at!]!) } : null,
+      page: row ? { live, revision: pages.revision[at!]!, originMatches: record && originPath(pages.origin.get(at!) ?? pages.sourcePath[at!]!) === pageOrigin(pages.sourcePath[at!]!, pages.slug[at!]!), ...(!live && pages.syncDeleted(at!) ? { syncDeleted: true } : {}) } : null,
       record: record ? { blobOids: recordBlobOids, revision: recordRevision != null ? String(recordRevision) : null, parserSame: sameParser(pages.parserOf(at!), fp(path)) } : null,
       attested, levelSha256: probe?.rawSha256 ?? null,
       published: !!attested?.hash && probe?.rawSha256 === attested.hash,
-      hold: hold ? { atLevel: holdAtLevel(hold, level, probe?.rawSha256 ?? null) && !moved.has(path), rescreenDue: holdRescreenDue(hold, retry.has(hold.path)), retried: retry.has(hold.path) } : null,
+      hold: hold ? { atLevel: holdAtLevel(hold, level, probe?.rawSha256 ?? null) && !moved.has(path), rescreenDue: holdRescreenDue(hold, retry.has(hold.path)), retried: retry.has(hold.path), ...(unscreenedDrift(hold) ? { unscreened: true } : {}), ...(hold.code === 'file_drift' && fileDriftSide(hold.meta) === 'deleted' ? { deletionSide: true } : {}), ...(moved.has(path) ? { moved: true } : retry.has(hold.path) && !holdRescreenDue(hold, false) ? { retryOnly: true } : {}) } : null,
       marker: marker ?? virtualMarker, baseline: needsBaseline ? baselineOf(path) : null,
       spelling: legacySpelling.has(path) ? 'legacy' : twins.has(path),
       episodeUnsatisfied: input.pass ? !!input.pass.episodeFullId && live && (record ? pages.fullEpisode[at!] : undefined) !== input.pass.episodeFullId
         : input.full === true && live,
-      fullObligation: input.pass ? !!input.pass.episodeFullId : input.full === true,
-      keepDb: !mirror && keepDbPrefixes.length > 0 && row && isKeepDbSlug(pages.slug[at!]!, keepDbPrefixes),
+      derivedCurrent: live && pages.derivedCurrent(at!), fullObligation: input.pass ? !!input.pass.episodeFullId : input.full === true, ...(removedFile.has(path) ? { removedFile: true as const } : {}),
+      keepDb: !mirror && keepDbPrefixes.length > 0 && row && isKeepDbSlug(pages.slug[at!]!, keepDbPrefixes), dbOnly: row && (dbOnlyUnknown ? isDeclaredDbOnlySlug(pages.slug[at!]!, storage) || 'unknown' : dbOnlyVerdict(pages.slug[at!]!, storage)),
       openWork: row && open.pageIds.has(Number(pages.id[at!])) || open.origins.has(origin),
     };
     return { state, ...(row ? { at } : {}), ...(legacyPageless ? { legacyPageless } : {}) };
@@ -775,7 +913,7 @@ export async function readShadowLevel(engine: BrainEngine, input: { sourceId: st
     }).then(found => { timings.legacy = t(); return found; })
     : new Map<string, string>();
 
-  const classifiedKey = JSON.stringify([treeKey, mode, input.pass?.episodeFullId ?? null, input.full === true, mirror, keepDbPrefixes, pack?.identity ?? null, baselineCommit, !!input.pass?.bootstrap, [...colonRefused].sort()]);
+  const classifiedKey = JSON.stringify([treeKey, mode, strict, input.pass?.episodeFullId ?? null, input.full === true, mirror, keepDbPrefixes, storage?.db_only ?? [], dbOnlyUnknown, pack?.identity ?? null, baselineCommit, !!input.pass?.bootstrap, [...colonRefused].sort()]);
   const reuse = snapshot.changed && priorClassified?.key === classifiedKey ? reusableMatched(priorClassified.paths, matchedUnchanged({ pages, tree, byOrigin, claimants, holds: holdByGitPath, markers, open,
     changed: confirmChangedPaths(pages, snapshot.changed, (sourcePath, slug) => gitPathOf(pageOrigin(sourcePath, slug))), indexDelta, spelled: path => twins.has(path) || legacySpelling.has(path), originOf })) : null;
   // A round that reuses nothing lets the previous round's paths go before it builds its own: one level held, not two.
@@ -783,7 +921,7 @@ export async function readShadowLevel(engine: BrainEngine, input: { sourceId: st
   t = timer();
   const paths: ShadowPath[] = [];
   let reused = 0;
-  const candidates: string[] = [], candidateAt: number[] = [];
+  const candidates: string[] = [], candidateAt: number[] = [], observed = new Map<string, string>(); // observed: LC-1 stats from before the probe (sync-removal-pending.ts)
   const settledBeforeDirtiness = new Set(['held', 'spelling', 'untracked', 'kept', 'delete', 'delete_drift', 'gone', 'deleted_same', 'deleted_edited', 'legacy_same', 'matched']);
   const shared = { mode, fullObligation: input.pass ? !!input.pass.episodeFullId : input.full === true };
   // The cached claims stay whole for the next round. A narrowed round classifies again the paths whose entry `matchedUnchanged`
@@ -798,14 +936,14 @@ export async function readShadowLevel(engine: BrainEngine, input: { sourceId: st
     if (kept) { if (!keepClaims) byOrigin.delete(path); paths.push(kept); reused++; continue; }
     const probe = probes.get(path);
     const { state, at, legacyPageless } = stateOf(path, mode === 'committed' && tree.has(path) ? 'clean' : null, probe);
-    const result = sharedResult(classifySyncPath(state));
+    const result = sharedResult(classifySyncPath(state, { strict }));
     // Rows 1-10 precede row 11 and `matched` settles either way, so only the rest are Dp candidates (design v3.2 §2.1).
     const staged = mode === 'committed' && tree.has(path) && !!indexDelta?.has(path) && (indexed(path)?.oid !== tree.get(path)!.oid || (indexed(path)?.stage ?? 0) !== 0);
     const revision = at === undefined ? null : pages.revision[at] ?? null;
     const claimed = claimants.get(path);
     const { ambiguous } = claimed ? selectOriginClaimant(claimed.map(page => ({ deleted_at: pages.deleted(page) ? true : null }))) : { ambiguous: null };
     const named = ambiguous ? claimed!.filter(page => ambiguous === 'several_tombstones' || !pages.deleted(page)) : [], ambiguousOrigin = ambiguous ? { kind: ambiguous, slugs: named.map(page => pages.slug[page]!), ids: named.map(page => Number(pages.id[page])) } : undefined;
-    if (mode === 'committed' && tree.has(path) && (!settledBeforeDirtiness.has(result.cls) || staged)) { candidates.push(path); candidateAt.push(paths.length); }
+    if (mode === 'committed' && tree.has(path) && (!settledBeforeDirtiness.has(result.cls) || result.restored || staged)) { candidates.push(path); candidateAt.push(paths.length); }
     else {
       // The row's fields the level keeps are copied onto the entry; only a candidate's row is read again (its dirtiness re-classifies it).
       if (!keepClaims) byOrigin.delete(path);
@@ -817,11 +955,12 @@ export async function readShadowLevel(engine: BrainEngine, input: { sourceId: st
     paths.push({ path, slug: at === undefined ? null : pages.slug[at] ?? null, pageId: at === undefined ? null : Number(pages.id[at]), revision, state, result, ...(legacyPageless ? { legacyPageless } : {}), ...(ambiguousOrigin ? { ambiguousOrigin } : {}) });
   }
   timings.classify = t();
-  if (candidates.length) {
+  if (candidates.length && !strict) {
     t = timer();
     const candidateIndex = new Map<string, GitIndexEntry>();
-    for (const path of candidates) { if (step.due()) await step.pause(); const entry = indexed(path); if (entry) candidateIndex.set(path, entry); }
-    const probed = await probeDirtiness(root, gitRoot, candidates, tree, candidateIndex, { step });
+    for (const path of candidates) { if (step.due()) await step.pause(); observed.set(path, workingFileStat(gitRoot, path)); const entry = indexed(path); if (entry) candidateIndex.set(path, entry); }
+    const probed = await probeDirtiness(root, gitRoot, candidates, tree, candidateIndex, { step, persist: input.pass?.levelReuse === true,
+      ...(levelReuseVerify() ? { verify: (reused: number, differs: string | null) => { if (reused) reportLevelReuseCheck('dirtiness probes', `${reused} reused`, differs); } } : {}) });
     timings.Dp = (timings.Dp ?? 0) + t();
     t = timer();
     for (const [k, path] of candidates.entries()) {
@@ -829,10 +968,13 @@ export async function readShadowLevel(engine: BrainEngine, input: { sourceId: st
       const probe = probed.get(path);
       const i = candidateAt[k]!;
       const { state } = stateOf(path, (probe?.dp ?? 'unknown') as SyncPathState['dirty'], probe);
-      paths[i] = { ...paths[i]!, state, result: sharedResult(classifySyncPath(state)) };
+      paths[i] = { ...paths[i]!, state, result: sharedResult(classifySyncPath(state, { strict })) };
     }
     timings.classify += t();
   }
+
+  t = timer();
+  if (await reclassifyByOrigin(gitRoot, [head, baselineCommit], paths, step, strict, input.pass)) timings.origin = t();
 
   // Adoption by hash needs the level's bytes: committed mode reads the blobs of the candidates that could adopt.
   const needBytes = await filterYielding(paths, entry => !['matched', 'held', 'dirty'].includes(entry.result.cls) && entry.state.levelSha256 === null && entry.state.level !== null
@@ -844,11 +986,11 @@ export async function readShadowLevel(engine: BrainEngine, input: { sourceId: st
       const bytes = blobs.get(entry.state.level!);
       if (!bytes) continue;
       const state = { ...entry.state, levelSha256: sha256(bytes) };
-      Object.assign(entry, { state, result: classifySyncPath(state) });
+      Object.assign(entry, { state, result: classifySyncPath(state, { strict }) });
     }
     timings.level_bytes = t();
   }
-
+  if (strict && input.pass?.conversion) bindConversion(paths, scope, input.pass.conversion);
   const kind = syncPassKind({ converged: null, head, parserFp: '', pack: pack?.identity ?? null, selectionFp: '', now: Date.now(), openEpisode: input.full === true, owedTail: false,
     retryRow: retry.size > 0, notConvergedStreak: 0, mismatchStreak: 0, requestNewer: false, openAtStampFinished: false, workingChange: false,
     rescreenDueHold: holds.some(hold => holdRescreenDue(hold, retry.has(hold.path))), full: input.full === true });
@@ -857,19 +999,43 @@ export async function readShadowLevel(engine: BrainEngine, input: { sourceId: st
     cache.classified = { key: classifiedKey, treeKey, paths };
     if (!colonRefused.size) cache.domain = domainCache(levelD, treeKey);
   }
-  return { sourceId, incarnation, root, gitRoot, scope, slugMode, mode, head, baselineCommit, full: input.full === true, kind: kind.kind, kindBlockers: kind.blockers,
+  return { sourceId, incarnation, root, gitRoot, scope, slugMode, mode, strict, head, baselineCommit, full: input.full === true, kind: kind.kind, kindBlockers: kind.blockers,
     heldRenames: holds.flatMap(hold => hold.meta.rename_from ? [{ path: toGit(hold.path), rename: hold.meta.rename_from }] : []),
-    releasableHolds: holds.filter(hold => !domain.has(toGit(hold.path))).map(hold => hold.path),
-    paths, reconcilable, ...(colon.refusals.size ? { fileRefusals: [...colon.refusals.values()] } : {}), timings_ms: timings, statements: statements + attestationStatements + 3,
-    ...(confirm ? { confirm: narrow ? { ...confirm, narrow: narrow === 'taken' && !reuse ? 'classified' : narrow } : confirm } : {}), ...(reuse ? { reused } : {}), pack: pack?.identity ?? null,
+    releasableHolds: holds.filter(hold => releasableHold(hold, domain.has(toGit(hold.path)), dbOnlyUnknown, storage)).map(hold => hold.path),
+    deletionCandidates: deletionCandidates(holds, path => domain.has(path) && !tree.has(path)
+      && !(mode === 'working' && (untracked.has(path) || index.has(path))) && !readPresent(root, path, scope), toGit),
+    paths, reconcilable, openWrites: open.writes, ...removalPendingField(mode, paths as Iterable<ShadowPath>, path => workingFileStat(gitRoot, path), observed), ...(colon.refusals.size ? { fileRefusals: [...colon.refusals.values()] } : {}), timings_ms: timings, statements: statements + attestationStatements + 3,
+    ...(confirm ? { confirm: narrow ? { ...confirm, narrow: narrow === 'taken' && !reuse ? 'classified' : narrow } : confirm } : {}), ...(reuse ? { reused } : {}), ...(treeReuse ? { treeReuse } : {}), pack: pack?.identity ?? null,
     selection: { exclude: [...exclude].sort(), includeHidden: [...includeHidden].sort(), strategy, srcSubpath: scope || null, mode },
     rescreenDue: holds.filter(hold => holdRescreenDue(hold, retry.has(hold.path))).map(hold => toGit(hold.path)), workingCache: hashed?.cache ?? null };
 }
 
+/** A recorded page origin as the level names it: a source-root page's legacy Git-root spelling loses its scope (#5610). */
+function scopedPageOrigin(recorded: string, slug: string, originScope: SyncOriginScope): string {
+  const { scope, slugMode } = originScope;
+  if (slugMode !== 'source-root' || !scope || !recorded.startsWith(`${scope}/`)) return recorded;
+  const stripped = recorded.slice(scope.length + 1);
+  return sameSyncOrigin(recorded, stripped, originScope, slug) ? stripped : recorded;
+}
+
 /** The level's settings, one round trip each and all in flight together; null for a company-brain source. */
+/** `T`'s eligible entries and its ':' paths (#5032: refused, never part of the level), walked from the listing the last pass may have kept (sync-tree-reuse.ts). */
+async function eligibleListing(gitRoot: string, head: string, scope: string, opts: { key: string[]; canonical: string; allowed: boolean; step: LoopYield; eligible: (path: string) => boolean;
+  prime: (listing: Map<string, GitTreeEntry>) => Map<string, GitTreeEntry> }): Promise<{ tree: Map<string, GitTreeEntry>; colon: string[]; reuse: TreeReuse }> {
+  const listed = await readTreeLevelReusing(gitRoot, head, scope, { key: opts.key, canonical: opts.canonical, allowed: opts.allowed, shared: opts.step });
+  const tree = new Map<string, GitTreeEntry>(), colon: string[] = [];
+  for (const [path, entry] of opts.prime(listed.tree)) {
+    if (isWindowsColonTarget(path)) colon.push(path);
+    else if (opts.eligible(path)) tree.set(path, entry);
+    if (opts.step.due()) await opts.step.pause();
+  }
+  listed.keep();
+  return { tree, colon, reuse: listed.reuse };
+}
+
 async function readLevelSettings(engine: BrainEngine, context: ManagedSyncContext, scope: string, input: { workingTree?: boolean; pass?: PassLevelInput }) {
   const { sourceId, root } = context;
-  const [company, slugModeRead, excludeRead, includeHiddenRead, workingRead, packRead, mirrorRead] = await Promise.allSettled([
+  const [company, slugModeRead, excludeRead, includeHiddenRead, workingRead, packRead, mirrorRead, metafilePagesRead] = await Promise.allSettled([
     currentCompanyBrainSync(sourceId) ? Promise.resolve(true) : getCompanyBrainProfile(engine, sourceId).then(profile => !!profile),
     scope && input.pass?.slugMode ? Promise.resolve(input.pass.slugMode) : scope ? resolveSlugRootMode(engine, { sourceId, explicitGitRoot: false, slugPrefix: resolveSlugForPath(join(scope, 'x.md')).slice(0, -2), dryRun: true }) : Promise.resolve('git-root' as const),
     syncExcludePatterns(engine, [...input.pass?.exclude ?? []]),
@@ -877,13 +1043,16 @@ async function readLevelSettings(engine: BrainEngine, context: ManagedSyncContex
     input.workingTree === undefined ? engine.getConfig('sync.include_working_tree') : Promise.resolve(null),
     input.pass?.noSchemaPack ? Promise.resolve(null) : loadActivePackForEngine(engine, { remote: false, sourceId }).catch(() => null),
     sourceMirrorReadOnly(engine, sourceId),
+    readMetafilePagesMode(engine),
   ]);
   const settled = <T>(read: PromiseSettledResult<T>): T => { if (read.status === 'rejected') throw read.reason; return read.value; };
   if (settled(company)) return null;
+  let storageInvalid = false;
+  const storage = (() => { try { return loadStorageConfig(root); } catch { storageInvalid = true; return null; } })();
   return { slugMode: settled(slugModeRead), exclude: settled(excludeRead), pack: settled(packRead), mirror: settled(mirrorRead), workingConfig: settled(workingRead),
-    strategy: input.pass?.strategy ?? (context.source.config?.strategy as string | undefined) ?? 'markdown',
+    metafilePages: settled(metafilePagesRead), strict: context.source.config?.canonical === 'git', strategy: input.pass?.strategy ?? (context.source.config?.strategy as string | undefined) ?? 'markdown',
     includeHidden: [...new Set([...input.pass?.includeHidden ?? [], ...(settled(includeHiddenRead) ?? '').split(/[\n,]/).map(v => v.trim()).filter(Boolean)].map(v => v.endsWith('/') ? `${v}**` : v))],
-    keepDbPrefixes: (() => { try { return loadStorageConfig(root)?.keep_db ?? []; } catch { return []; } })() };
+    keepDbPrefixes: storage?.keep_db ?? [], storage, dbOnlyUnknown: storageInvalid || hasUnresolvedDbOnlyDeclaration(root, storage) };
 }
 
 /** A failed mark, proof or delta read: the round reads again without them (it aborted a Postgres snapshot). */
@@ -899,15 +1068,21 @@ const confirmGuard = <T>(read: Promise<T>) => read.catch((error: unknown) => { t
 async function readRoundSnapshot(engine: BrainEngine, input: { kind: 'postgres' | 'pglite'; sourceId: string; incarnation: string; worktreeId: string; parser: SyncImportParser; step: LoopYield;
   reuse?: { cache: PassLevelCache; passId: string; recorded?: ReadonlySet<number>; working: boolean; head: string } }, timed: <T>(key: string, read: () => Promise<T>) => Promise<T>) {
   const { kind, sourceId, incarnation, worktreeId, reuse } = input;
-  // Reused only at the same commit, worktree and parser, in committed mode: working mode always reads `I⋈P` whole.
-  const key = JSON.stringify([sourceId, incarnation, worktreeId, reuse?.head, input.parser]);
-  const unkeyed = reuse?.cache.pages && (reuse.working || reuse.cache.pages.key !== key) ? { taken: false, reason: reuse.working ? 'working' : 'key', rows: 0 } : undefined;
-  let prior = reuse && !unkeyed ? reuse.cache.pages : undefined;
+  // Reused at the same worktree and parser, in committed mode: working mode always reads `I⋈P` whole. A pass's own round at the same
+  // commit proves the previous round's table with attribution; GST-3534: one at a later commit (HEAD moved under the pass), like the
+  // next pass's first round, proves it `across` (every changed row re-read, any writer's), since `I⋈P` holds no Git state.
+  const key = JSON.stringify([sourceId, incarnation, worktreeId, reuse?.head, input.parser]), acrossKey = JSON.stringify([sourceId, incarnation, worktreeId, input.parser]);
+  const cached = reuse?.cache.pages;
+  const across = cached && (cached.across || cached.key !== key) ? true as const : undefined;
+  const keyed = cached && (cached.across ? cached.key === acrossKey : cached.acrossKey === acrossKey);
+  const unkeyed = cached && (reuse!.working || !keyed) ? { taken: false, reason: reuse!.working ? 'working' : 'key', rows: 0, ...(across ? { across } : {}) } : undefined;
+  let prior = reuse && !unkeyed ? (across && !cached!.across ? { ...cached!, across } : cached) : undefined;
   const confirming = prior !== undefined;
   if (reuse) reuse.cache.pages = undefined;
   const round = (marking: boolean) => withRoundSnapshot(engine, async exec => {
     const base = marking ? prior?.mark : undefined;
-    const proof = base ? confirmGuard(timed('confirm', () => proveConfirm(exec, { sourceId, incarnation, passId: reuse!.passId, base, recorded: reuse!.recorded, postgres: kind === 'postgres', parallel: true }))) : null;
+    const proof = base ? confirmGuard(timed('confirm', () => proveConfirm(exec, { sourceId, incarnation, passId: reuse!.passId, base, recorded: reuse!.recorded, postgres: kind === 'postgres', parallel: true,
+      ...(across ? { across } : {}) }))) : null;
     const marked = marking && !base ? confirmGuard(readLevelMark(exec, sourceId, incarnation)) : null;
     // PGLite has no snapshot: the mark (or the proof, the next round's mark) runs before the reads it vouches for.
     if (kind === 'pglite') await (proof ?? marked)?.catch(() => undefined);
@@ -920,8 +1095,9 @@ async function readRoundSnapshot(engine: BrainEngine, input: { kind: 'postgres' 
     // A failed mark fails what was pipelined after it: the mark's failure is the one to report.
     const read = confirmed?.read ?? await timed('pages', () => readPages(exec, kind, sourceId, incarnation, input.parser, undefined, input.step)).catch(async (error: unknown) => { await marked; throw error; });
     const mark = confirmed?.mark ?? (marked ? await marked : null);
+    if (confirmed?.read && levelReuseVerify()) await verifyReusedPages(exec, { kind, sourceId, incarnation, parser: input.parser, table: confirmed.read.pages, how: !across ? 'in a pass' : cached!.across ? 'across passes' : 'in a pass at a later commit' });
     const [work, markers, passRow] = await others;
-    if (reuse && mark) reuse.cache.pages = { key, mark, table: read!.pages };
+    if (reuse && mark) reuse.cache.pages = { key, acrossKey, mark, table: read!.pages };
     const confirm = confirmed?.confirm ?? unkeyed;
     return { pages: read!.pages, open: work, markers, passRow, statements: read!.statements + work.statements + 2 + (marked ? 1 : proof ? (kind === 'postgres' ? 6 : 1) : 0), ...(confirm ? { confirm } : {}),
       ...(confirmed?.read ? { changed: confirmed.changed } : {}) };
@@ -930,7 +1106,7 @@ async function readRoundSnapshot(engine: BrainEngine, input: { kind: 'postgres' 
   try { return await round(true); } catch (error) {
     if (!(error instanceof ConfirmFailure)) throw error;
     prior = undefined;
-    return { ...await round(false), ...(confirming ? { confirm: { taken: false, reason: 'error', rows: 0 } } : {}) };
+    return { ...await round(false), ...(confirming ? { confirm: { taken: false, reason: 'error', rows: 0, ...(across ? { across } : {}) } } : {}) };
   }
 }
 
@@ -939,10 +1115,27 @@ async function readRoundSnapshot(engine: BrainEngine, input: { kind: 'postgres' 
  * re-read into them, when the counts then account for every row (no deletion); else `read: null` and the caller reads
  * whole. Either way S2's mark is the next round's.
  */
+/** Pages a cross-pass delta may re-read whatever the table's size. */
+const LEVEL_REUSE_DELTA_MIN = 2_000;
+
+/** GBRAIN_SYNC_LEVEL_REUSE_VERIFY: the reused `I⋈P` against a whole read in the same snapshot, page by page (sync-tree-reuse.ts). */
+async function verifyReusedPages(exec: Exec, input: { kind: 'postgres' | 'pglite'; sourceId: string; incarnation: string; parser: SyncImportParser; table: PageTable; how: string }): Promise<void> {
+  const whole = (await readPages(exec, input.kind, input.sourceId, input.incarnation, input.parser))!.pages;
+  const rows = (table: PageTable) => new Map(Array.from({ length: table.length }, (_, i) => {
+    const { arm1: _a, attested_hash: _h, ...row } = table.row(i);
+    return [String(row.id), JSON.stringify(row)] as const;
+  }));
+  const reused = rows(input.table), fresh = rows(whole);
+  reportLevelReuseCheck('I⋈P', input.how, reused.size !== fresh.size ? `${reused.size} pages, whole read ${fresh.size}`
+    : [...fresh].find(([id, row]) => reused.get(id) !== row)?.[0]);
+}
+
 async function confirmPages(exec: Exec, input: { kind: 'postgres' | 'pglite'; sourceId: string; incarnation: string; parser: SyncImportParser;
   prior: NonNullable<PassLevelCache['pages']>; proof: Promise<ConfirmProof> }, timed: <T>(key: string, read: () => Promise<T>) => Promise<T>) {
-  const proof = await input.proof, { table } = input.prior;
-  if (!proof.ok) return { read: null, mark: proof.mark, confirm: { taken: false, reason: proof.reason, rows: 0 } };
+  const proof = await input.proof, { table } = input.prior, across = input.prior.across ? { across: input.prior.across } : {};
+  if (!proof.ok) return { read: null, mark: proof.mark, confirm: { taken: false, reason: proof.reason, rows: 0, ...across } };
+  // Across passes a delta past a quarter of the table (and LEVEL_REUSE_DELTA_MIN pages) reads whole: cheaper, and no larger a risk.
+  if (proof.across && proof.pages.length > Math.max(LEVEL_REUSE_DELTA_MIN, table.length / 4)) return { read: null, mark: proof.mark, confirm: { taken: false, reason: 'delta_large', rows: 0, ...across } };
   const want = new Set(proof.pages), slots = new Map<string, number>();
   const step = loopYield();
   for (let i = 0; i < table.length && slots.size < want.size; i++) {
@@ -957,15 +1150,33 @@ async function confirmPages(exec: Exec, input: { kind: 'postgres' | 'pglite'; so
   const changed = { rewritten: [...slots.values()].map(slot => ({ slot, sourcePath: table.sourcePath[slot]!, slug: table.slug[slot]! })), from: table.length };
   const read = proof.pages.length ? await confirmGuard(timed('pages', () => readPages(exec, input.kind, input.sourceId, input.incarnation, input.parser, { table, ids: proof.pages, slots })))
     : { pages: table, statements: 0 };
-  if (!read) return { read: null, mark: proof.mark, confirm: { taken: false, reason: 'page_left_level', rows: 0 } };
-  if (!countsMatch(input.prior.mark, proof, { pages: read.pages.length, newRecords })) return { read: null, mark: proof.mark, confirm: { taken: false, reason: 'counts', rows: 0 } };
-  return { read, mark: proof.mark, confirm: { taken: true, reason: null, rows: proof.pages.length }, changed };
+  if (!read) return { read: null, mark: proof.mark, confirm: { taken: false, reason: 'page_left_level', rows: 0, ...across } };
+  if (!countsMatch(input.prior.mark, proof, { pages: read.pages.length, newRecords })) return { read: null, mark: proof.mark, confirm: { taken: false, reason: 'counts', rows: 0, ...across } };
+  return { read, mark: proof.mark, confirm: { taken: true, reason: null, rows: proof.pages.length, ...across }, changed };
 }
 
 /**
  * #6926, folded into 4b: what a folded checkpoint needs of the round's `I⋈P` (S1): its mark, its page count and its largest
  * page id (a page past it is one the pass created). Null when the round left no marked `I⋈P` (working mode, a failed mark).
  */
+/** See ConversionBinding: an unapproved or moved Git verdict over a database version becomes the hold a mixed pass gives it. */
+function bindConversion(paths: ShadowPath[], scope: string, binding: ConversionBinding): void {
+  for (const [i, entry] of paths.entries()) {
+    const r = entry.result;
+    const gitWins = r.gitWins ?? (r.cls === 'held' && r.action === 'import' ? classifySyncPath({ ...entry.state, hold: null }, { strict: true }).gitWins : undefined);
+    if (!gitWins || r.settled || r.inFlight || (r.action !== 'import' && r.action !== 'delete')) continue;
+    const path = scope && entry.path.startsWith(`${scope}/`) ? entry.path.slice(scope.length + 1) : entry.path;
+    const expected = binding.expect.get(path);
+    if (expected && String(entry.pageId) === expected.id && (entry.revision ?? null) === expected.revision && (expected.blob === undefined || (entry.state.level ?? null) === expected.blob)) continue;
+    binding.reclassified.add(path);
+    const result: SyncClassified = r.action === 'delete'
+      ? { cls: 'delete_drift', settled: false, action: 'hold', side: 'deleted', state: 'file_gone', inFlight: false, classAction: 'repair' }
+      : { cls: 'drift', settled: false, action: 'hold', side: entry.state.record?.revision != null ? 'both' : 'unknown', inFlight: false, classAction: 'repair' };
+    paths[i] = { path: entry.path, slug: entry.slug, pageId: entry.pageId, revision: entry.revision, state: entry.state, result,
+      ...(entry.legacyPageless ? { legacyPageless: entry.legacyPageless } : {}), ...(entry.ambiguousOrigin ? { ambiguousOrigin: entry.ambiguousOrigin } : {}) };
+  }
+}
+
 export function passFoldBase(cache: PassLevelCache): { mark: LevelMark; pages: number; maxId: string } | null {
   const table = cache.pages?.table;
   if (!table || !cache.pages) return null;
@@ -998,7 +1209,8 @@ export async function passWritesMatched(exec: Exec, input: { kind: 'postgres' | 
       page: { live: true, revision: pages.revision[i]!, originMatches: syncOriginPath(pages.origin.get(i) ?? sourcePath) === syncOriginPath(sourcePath) },
       record: { blobOids: pages.oids(i, level), revision: recordRevision != null ? String(recordRevision) : null, parserSame: sameParser(pages.parserOf(i), parserFor(writer.path)) },
       attested: null, levelSha256: null, published: false, hold: null, marker: null, baseline: null, spelling: false,
-      episodeUnsatisfied: !!input.episodeFullId && pages.fullEpisode[i] !== input.episodeFullId, fullObligation: !!input.episodeFullId, keepDb: false, openWork: false };
+      episodeUnsatisfied: !!input.episodeFullId && pages.fullEpisode[i] !== input.episodeFullId, derivedCurrent: pages.derivedCurrent(i), fullObligation: !!input.episodeFullId,
+      keepDb: false, openWork: false };
     if (classifySyncPath(state).cls !== 'matched') return false;
   }
   return true;
@@ -1081,6 +1293,13 @@ function readPresent(root: string, gitPath: string, scope: string): boolean {
   try { return readSyncFile(root, path) !== null; } catch { return true; }
 }
 
+/**
+ * #7199: a side-`unknown` drift hold written before the drift screen compared the page with the file at the baseline commit
+ * (`drift_version` below FILE_DRIFT_VERSION). The pass that wrote it moved the baseline to the held file, so its one re-screen
+ * (sync-holds.ts holdRescreenDue) also compares the page with the file's earlier committed versions.
+ */
+const unscreenedDrift = (hold: GitHoldRecord) => hold.code === 'file_drift' && fileDriftSide(hold.meta) === 'unknown' && ((hold.meta.drift_version ?? 0) < FILE_DRIFT_VERSION || hold.meta.history_unread === true);
+
 /** Whether a hold still describes the path at level `L`, in the hold's own domain (a pinned blob, working bytes, or a deletion). */
 function holdAtLevel(hold: GitHoldRecord, level: string | null, diskSha256: string | null): boolean {
   if (hold.meta.deleted) return level === null;
@@ -1155,7 +1374,7 @@ export async function passIdleProbe(engine: Pick<BrainEngine, 'executeRaw'>, inp
         AND 'r:'||request_id::text IN (SELECT id FROM stamp))
         + (SELECT count(*) FROM persistence_effects e JOIN persistence_requests r ON r.id = e.request_id
             WHERE r.worktree_id = $4 AND e.kind = 'git' AND e.state IN ('queued','running') AND 'e:'||e.id::text IN (SELECT id FROM stamp)) AS still_open,
-      EXISTS (SELECT 1 FROM persistence_effects e WHERE e.kind = 'git' AND e.state <> 'committed' AND e.request_id IN (SELECT id::uuid FROM pass,
+      EXISTS (SELECT 1 FROM persistence_effects e WHERE e.kind = 'git' AND e.state <> 'committed' AND NOT (e.data ? 'settled') AND e.request_id IN (SELECT id::uuid FROM pass,
         jsonb_array_elements_text(CASE WHEN jsonb_typeof(value->'obligations'->'converged'->'writeback')='array' THEN value->'obligations'->'converged'->'writeback' ELSE '[]'::jsonb END) AS w(id))) AS writeback_open`,
     [MANAGED_SYNC_PASS_OP, `${input.sourceId}:${input.incarnation}`, input.requestHwm, input.worktreeId, input.openAtStamp ? [...input.openAtStamp] : null, input.sourceId, input.incarnation]);
   return { passRow: probe?.pass_row ?? null, newer: probe?.newer === true, pending: probe?.pending === true, stillOpen: Number(probe?.still_open ?? 0), writebackOpen: probe?.writeback_open === true };
@@ -1187,5 +1406,14 @@ export async function statusConvergence(engine: BrainEngine, sourceId: string): 
   } catch (error) {
     const code = (error as { code?: unknown }).code;
     return { dry_run: true, status: 'unavailable', code: typeof code === 'string' ? code : 'convergence_read_failed', message: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** LC-1: a working-tree file's stat for the removal-pending check (sync-removal-pending.ts): its working-stat key (device, inode, mode, size, mtime and ctime), `absent` or `unreadable`. */
+export function workingFileStat(gitRoot: string, path: string): string {
+  try {
+    return workingStatKey(lstatSync(join(gitRoot, path), { bigint: true })) ?? 'unreadable';
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'absent' : 'unreadable';
   }
 }

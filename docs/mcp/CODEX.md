@@ -34,6 +34,28 @@ each entry by its sha256 fingerprint. Transcript capture (`SessionEnd`, with
 setup reports `native-verified` when it owns the trusted `UserPromptSubmit`
 hook. Details: [setup guide](../guides/setup.md#codex).
 
+Codex starts an MCP server with a short list of environment variables, so a key
+you exported in your shell does not reach gbrain on its own. Setup therefore
+lists the provider key names (`OPENAI_API_KEY`, `VOYAGE_API_KEY`,
+`ANTHROPIC_API_KEY` and the other provider `*_API_KEY` and `*_BASE_URL` names)
+under `env_vars` in `[mcp_servers.gbrain]`. Codex forwards each one that is set
+and skips the rest, so a key you already use gives the session semantic search.
+Only names are written, never values.
+
+Codex 0.147 and newer wait only one second for MCP servers to start before a
+session's first turn, and a server still starting after that is left out of the
+whole `codex exec` run, with no warning. `gbrain serve` takes about a second to
+start, so setup also sets `mcp_optional_startup_grace_ms = 0` at the top of
+config.toml. On Codex 0.151 and newer, Codex then waits for each server up to its `startup_timeout_sec`
+(10 seconds unless you set one), and starts without a server that is broken.
+The setting applies to every MCP server in that config, not only gbrain. Setup
+never changes a value you set yourself (it says so when yours is above 0), and
+`--remove` deletes the key only while it is still setup's `0`. The plugin and
+`codex mcp add` paths write nothing here: add the line yourself if a session
+sometimes lists no gbrain tools. Codex 0.147 to 0.150 have no such setting and
+ignore the key, except that `codex exec --strict-config` refuses to load a
+config that has it; upgrade Codex to 0.151 or newer to get the longer wait.
+
 ## Install as a Codex plugin (recommended)
 
 gbrain ships as a native Codex plugin — MCP server + a curated brain-first
@@ -59,26 +81,38 @@ branch carries the variant trees already, so enabling is a two-line
 marketplace edit once verified — TODOS.md follow-up).
 
 **Prerequisites.** The plugin cannot ship the gbrain binary; install it once
-(`bun install -g github:garrytan/gbrain#latest-stable` — the npm package
+(`bun install -g github:garrytan/gbrain#stable` — the npm package
 named `gbrain` is unrelated, never `npm install -g gbrain`) and create a
 brain (`gbrain init` — zero-config local PGLite by default). The bundled
 `setup` skill walks both. With no binary, the plugin's MCP server exits with
 that exact install one-liner on stderr; with no brain, it exits with
 "No brain configured. Run: gbrain init". Unix (macOS/Linux) only.
 
-**What ships.** The MCP server runs `gbrain serve --surface full
---source-guard` through the bundled launcher (`.agents/gbrain-launcher`,
+**What ships.** The MCP server runs `gbrain serve` on the full surface with
+`--source-guard` through the bundled launcher (`.agents/gbrain-launcher`,
 resolution order: `$GBRAIN_BIN` → `~/.bun/bin/gbrain` → `gbrain` on PATH — the
 sanctioned install location is preferred over PATH so a stray `gbrain` earlier
 on PATH can't shadow it).
 `full` is every operation (the seven memory verbs, page and bulk writes
-such as `put_pages`, graph and skill tools), the surface every registration
-gbrain writes pins; the curated skills drive host-side work through the
+such as `put_pages`, graph and skill tools); the plugin keeps it because a plugin
+update rewrites existing installs (`gbrain setup codex` registers `full` too; new registrations for other harnesses pin starter). The curated skills drive host-side work through the
 `gbrain` CLI. A harness that caps its tool count can narrow every new session
 on this machine with `GBRAIN_SURFACE=starter` (or `verbs`) in the env that
 launches Codex, or use the bootstrap lane below. Unlike the OpenClaw bundle, the plugin ships the host-side skills
 too (setup, migrate, smoke-test, gbrain-upgrade, schema authoring) — a plugin
 user IS the brain host.
+
+**Per-turn hook.** The plugin also declares the `UserPromptSubmit` hook
+`gbrain setup codex` writes (`gbrain hook user-prompt --harness codex`, 15 s),
+run through the launcher with `GBRAIN_HOOK_LANE=plugin`. Codex skips a plugin
+hook until you trust it: open `/hooks` in the CLI, review it, and trust it.
+While a brain-first block is installed it puts the brain-first rule beside
+each turn (`gbrain setup codex --instructions-only` writes the block; doctor
+`harness_wiring` and `gbrain post-upgrade` name that command when it's
+missing), and it adds the setup hook's read-context block when a serve is
+running. When `gbrain setup codex` or `gbrain bootstrap` already wires the
+event in `$CODEX_HOME/hooks.json`, the plugin's hook exits without output, so
+each turn gets it once. `GBRAIN_HOOKS=0`, or a recorded `gbrain setup codex --no-hooks`, turns it off.
 
 **Routing under the plugin lane.** The plugin serve is user-global and runs
 with the plugin snapshot as its working directory, so the per-project
@@ -106,7 +140,7 @@ signal — if its server isn't working, fix the binary, or remove the plugin.
 
 **Upgrading** has two halves: `codex plugin marketplace upgrade` refreshes
 the plugin snapshot (skills + manifests); the `gbrain-upgrade` skill or a
-`bun install -g github:garrytan/gbrain#latest-stable` re-run refreshes the
+`bun install -g github:garrytan/gbrain#stable` re-run refreshes the
 binary the launcher resolves.
 
 ## Connect without the plugin
@@ -182,6 +216,33 @@ Codex stores the env-var *name* (`GBRAIN_REMOTE_TOKEN`), not the token itself, a
 reads the value when it launches the MCP server. Add the `export` line to your
 `~/.zshrc` / `~/.bashrc` so it's set in every session.
 
+## Brain-first instructions
+
+Registering the MCP server only makes the tools available. Agents seldom call a
+brain nobody told them about, so finish the install with:
+
+```bash
+gbrain setup codex --instructions-only
+```
+
+It writes one short marked block into `$CODEX_HOME/AGENTS.md` (or a non-empty `AGENTS.override.md`, since Codex
+then reads only the override): before answering any turn,
+search the brain first, read the best hit, fill gaps with other tools, apply your own
+access rules, then finish the task. Text outside the markers is never touched, a
+re-run upgrades the block in place, `--dry-run` previews it,
+`--no-instructions` opts out (and is remembered) and `--remove` takes it out.
+`gbrain setup codex` and `gbrain connect --agent codex --install` write it for
+you; the Codex plugin and a hand-run `codex mcp add` do not. While the block is
+installed, setup's UserPromptSubmit hook also leads every turn with the same rule.
+After a hand-run `codex mcp add`, `--instructions-only` adds that hook on its own
+(a group in `$CODEX_HOME/hooks.json` that prints only the rule, trusted in
+`config.toml`), unless setup, bootstrap or a gbrain plugin already carries it. It
+runs the hook once and exits non-zero with `turn_hook_not_loaded` when it does
+not load ([repair](../guides/repair.md#turn-hook-not-loaded)); `/hooks` inside a
+session lists it.
+`gbrain doctor` warns when the block is missing or out of date, or its per-turn
+hook is missing or untrusted.
+
 ## Always-loaded core memory
 
 Codex does not put MCP server instructions in the prompt, so core memory
@@ -224,14 +285,25 @@ codex mcp remove gbrain
 
 ## Notes
 
-- The token is a long-lived, full-access secret. Keep `GBRAIN_REMOTE_TOKEN` out of
-  version control and prefer a scoped token if your host supports one.
+- The token is a long-lived secret that carries its grant's scopes (a
+  `gbrain auth create` token minted without `--scopes` is full-access). Keep
+  `GBRAIN_REMOTE_TOKEN` out of version control and prefer a scoped token if
+  your host supports one.
 - Local stdio also works if you run the brain on the same machine:
-  `codex mcp add gbrain -- "$(command -v gbrain)" serve --surface full` — the
-  whole operation catalog, memory verbs ([MEMORY_VERBS v1](../protocol/MEMORY_VERBS_v1.md))
-  included, the surface every registration gbrain writes pins. A
-  `GBRAIN_SURFACE` value in the Codex server entry's `env` table overrides the
-  flag (`starter` or `verbs` for a harness that caps its tool count).
+  `gbrain setup codex` registers `serve --surface full` behind gbrain's launcher, so
+  the session directory's `bunfig.toml` and `.env` never load (`gbrain serve`
+  registered with a bare `codex mcp add` loads them). Codex gets every tool listed
+  because it does not reload its tool list: a tool `request_tools` unlocks stays
+  uncallable there, and on [harness-evals#609](https://github.com/garrytan/harness-evals/pull/609)
+  the starter registration got 12 of 64 right calls against 62 on full, at about the
+  same cost per request. To keep the starter registration, pin it:
+  `gbrain setup codex --surface starter --advertise verbs`. A pinned entry (any
+  `--surface`) stays as it is on every re-run; an entry that follows the default
+  moves with it, and setup prints the move and the line that keeps the old one. A
+  receipt written before setup recorded this keeps its entry and prints the line
+  that would move it. `gbrain config set mcp.default_surface_codex starter` turns the
+  Codex default back without an upgrade (`config unset` restores full). A
+  `GBRAIN_SURFACE` value in the Codex server entry's `env` table overrides the flag.
 - **PGLite brains are single-process.** PGLite is a single-writer embedded
   Postgres: the first running `gbrain serve` (the plugin's, or a stdio
   registration) owns the brain's data directory via the data-dir lock. A

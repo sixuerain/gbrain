@@ -6,11 +6,11 @@
  *   (`passResumeArgs`), so a scheduled re-screen does not drop the `--no-embed --no-extract` the episode carries;
  * - a drain that ends on a pass result reports `drain.remaining` from that pass (`result.pass.remaining`), not from a
  *   cursor the pass never returns;
- * - a delegated sync's progress-aware deadline extends while the owner's passes settle paths (`result.pass.settled`),
- *   as it did while a cursor index advanced.
+ * - a delegated sync's progress-aware deadline extends while the owner's passes commit pages, as it did while a cursor
+ *   index advanced; GBRA-133 PR 3a: a pass that only settled paths (screened them unchanged) is not progress.
  * Synthetic content only.
  */
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, jest, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -56,19 +56,22 @@ describe('#6712 PR 4b lane C: cursor readers on the pass', () => {
     expect(result.drain).toMatchObject({ outcome: 'resumable', stop_reason: 'deadline', passes: 1, remaining: 6 });
   });
 
-  test('a delegated deadline extends while the owner\'s passes settle paths, and stops once they settle none', async () => {
+  test('a delegated deadline extends while the owner\'s passes commit pages, and stops once they settle paths without committing', async () => {
     const lines: string[] = [];
-    // A 600 ms deadline with a 400 ms progress window: a slice that settles paths at 450 ms carries the run past 600 ms (to 850 ms).
+    // Fake timers drive setTimeout and performance.now together, so the 50 ms margin below is exact, not a runner's scheduling slack.
+    jest.useFakeTimers();
+    // A 600 ms deadline with a 400 ms progress window: a slice that commits a page at 450 ms carries the run past 600 ms (to 850 ms).
     const deadline = new DelegatedSyncDeadline(600, 400, line => lines.push(line));
     try {
-      await new Promise(resolve => setTimeout(resolve, 450));
+      jest.advanceTimersByTime(450);
       deadline.noteSlice(passResult(3, 5));
-      await new Promise(resolve => setTimeout(resolve, 350));
+      jest.advanceTimersByTime(350);
       expect(deadline.stop.signal.aborted).toBe(false);
       expect(lines.join('\n')).toContain('still progressing');
-      deadline.noteSlice(passResult(0, 5));
-      await new Promise(resolve => setTimeout(resolve, 500));
+      // GBRA-133 PR 3a: this slice settled paths but committed none (screened unchanged): no extension.
+      deadline.noteSlice({ ...passResult(3, 2), added: 0 });
+      jest.advanceTimersByTime(500);
       expect(deadline.stop.signal.aborted).toBe(true);
-    } finally { deadline.dispose(); }
+    } finally { deadline.dispose(); jest.useRealTimers(); }
   });
 });

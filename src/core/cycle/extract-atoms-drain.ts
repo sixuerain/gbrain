@@ -55,6 +55,9 @@ export interface ExtractAtomsDrainFailure {
   source: string;
   /** Bounded, sanitized failure reason (secrets/connection info redacted). */
   reason: string;
+  /** #7514: a write that did not commit: its request id (`gbrain write-request` explains it) and the refusal's own code. */
+  request_id?: string;
+  code?: string;
 }
 
 /**
@@ -111,13 +114,17 @@ export interface ExtractAtomsDrainDeps {
     providerFailure?: boolean;
     failureCount?: number;
     firstError?: string;
-    failures?: Array<{ source: string; reason: string }>;
+    failures?: Array<{ source: string; reason: string; request_id?: string; code?: string }>;
+    /** #7514: write failures that recorded a strike toward their hold this batch; a batch of them is progress, not a stall. */
+    writeStrikes?: number;
     budgetSkipped?: number;
     budget?: { spentUsd: number; capUsd: number };
     /** #6503: items the batch cut at `cycle.extract_atoms.max_input_chars` (partial disposition, not complete). */
     inputTruncated?: number;
     /** #6817: with `providerFailure`, what the outage was; unset reads as `transient`. */
     providerFailureClass?: DrainProviderFailureClass;
+    /** #9820: items queued for (or still in) an Anthropic batch; their answers arrive on a later run, so this is not a stall. */
+    batchPending?: number;
   }>;
   /**
    * Count remaining eligible-but-unextracted pages, or null on query error.
@@ -155,7 +162,7 @@ export interface ExtractAtomsDrainOpts {
  */
 export type DrainStop =
   | 'drained' | 'window' | 'deadline' | 'lock_lost' | 'aborted'
-  | 'no_progress' | 'max_batches' | 'provider_failure' | 'budget';
+  | 'no_progress' | 'max_batches' | 'provider_failure' | 'budget' | 'batch_pending';
 
 /**
  * #6817: why every item of a provider_failure batch failed. `auth`, `billing`,
@@ -235,14 +242,15 @@ export interface ExtractAtomsDrainResult {
  * #3813: the Minion handler's provider_failure throw IS the job's error_text
  * once it dead-letters, so it carries the representative `last_error` (already
  * secret-redacted + bounded above) — a missing provider key is a one-line
- * diagnosis instead of an opaque batches/remaining.
+ * diagnosis instead of an opaque batches/remaining. #10474: an item can fail before or after its provider call (a
+ * page-state write, an input that changed), so the text names item failures and leaves where to last_error.
  */
 export function formatDrainProviderFailure(
   result: Pick<ExtractAtomsDrainResult, 'batches' | 'remaining' | 'last_error'>,
   opts: { final?: boolean } = {},
 ): string {
   return (
-    `extract-atoms-drain: all provider calls failed this batch ` +
+    `extract-atoms-drain: every item attempted this batch failed ` +
     `(batches=${result.batches}, remaining=${result.remaining ?? '?'})` +
     `${result.last_error ? `; last error: ${result.last_error}` : ''}${opts.final ? '' : ' — retrying'}`
   );
@@ -349,7 +357,7 @@ export async function runExtractAtomsDrain(
           // (the #4539 shape) still contribute to the total via failureCount.
           const batchFailures = Array.isArray(r.failures)
             ? r.failures.filter(
-                (f): f is { source: string; reason: string } =>
+                (f): f is { source: string; reason: string; request_id?: string; code?: string } =>
                   f != null &&
                   typeof f === 'object' &&
                   typeof f.source === 'string' &&
@@ -367,6 +375,8 @@ export async function runExtractAtomsDrain(
               batch: batches,
               source: sanitizeFailureText(f.source, MAX_DRAIN_FAILURE_SOURCE_CHARS),
               reason: sanitizeFailureText(f.reason, MAX_DRAIN_FAILURE_REASON_CHARS),
+              ...(typeof f.request_id === 'string' ? { request_id: sanitizeFailureText(f.request_id, 64) } : {}),
+              ...(typeof f.code === 'string' ? { code: sanitizeFailureText(f.code, 64) } : {}),
             });
           }
           const representative = batchFailures[0];
@@ -413,11 +423,19 @@ export async function runExtractAtomsDrain(
           // #2144: a zero-ATOM batch can still be progress — tombstoned
           // zero-yield pages shrink the backlog without producing atoms. Only
           // stop when the backlog count genuinely didn't move.
-          if (r.extracted === 0 && r.skipped === 0) {
+          //
+          // #8445: a skip-only batch gets the same recount. An item the phase
+          // skips but the backlog still counts re-skipped every batch, so the
+          // drain ran to max_batches holding the cycle lock.
+          if (r.extracted === 0) {
+            // #7826: the window closed before this batch started its first item; that is a window stop, not a stall.
+            if (soft.signal.aborted) { stopped = 'window'; break; }
+            // #9820: what is left waits on a batch; the next run applies its answers.
+            if ((r.batchPending ?? 0) > 0) { stopped = 'batch_pending'; break; }
             const after = await count();
             if (hard.signal.aborted) break;
             if (after !== null) lastCount = after;
-            if (after === null || before === null || after >= before) { stopped = 'no_progress'; break; }
+            if (after === null || before === null || (after >= before && !((r.writeStrikes ?? 0) > 0))) { stopped = 'no_progress'; break; }
           }
         }
 
@@ -543,32 +561,40 @@ export async function runExtractAtomsDrainForSource(
         // + pages_processed both 0 means every attempted `chat()` call threw —
         // items that succeed with 0 atoms still count as processed, so this
         // does not fire on "provider fine, nothing extractable").
-        const failures = Array.isArray(d.failures) ? d.failures : [];
+        const reported: unknown[] = Array.isArray(d.failures) ? d.failures : [];
+        // #7514: a write that did not commit (its record names the request id) never reached a provider, so
+        // `failures` is the provider side only: a write failure neither makes nor classes a provider failure.
+        const written = (f: unknown): f is { request_id: string; code?: unknown; strikes?: unknown } =>
+          f != null && typeof f === 'object' && typeof (f as { request_id?: unknown }).request_id === 'string';
+        const failures = reported.filter(f => !written(f));
         const itemsSucceeded =
           Number(d.transcripts_processed ?? 0) + Number(d.pages_processed ?? 0);
         // #4730: carry EVERY per-item failure up as a typed {source, reason}
         // record (the pure loop bounds + sanitizes them) instead of the
         // #4539 collapse to count + one representative error — a mixed
         // three-failure batch used to be unrecoverable from `--json`.
-        const typedFailures = failures
-          .filter(
-            (f): f is { source: string; error: string } =>
-              f != null &&
-              typeof f === 'object' &&
-              typeof (f as { source?: unknown }).source === 'string' &&
-              typeof (f as { error?: unknown }).error === 'string',
-          )
-          .map(({ source, error }) => ({ source, reason: error }));
+        const typed = reported.filter(
+          (f): f is { source: string; error: string } =>
+            f != null &&
+            typeof f === 'object' &&
+            typeof (f as { source?: unknown }).source === 'string' &&
+            typeof (f as { error?: unknown }).error === 'string',
+        );
+        const typedFailures: Array<{ source: string; reason: string; request_id?: string; code?: string }> = typed
+          .map(({ source, error }) => ({ source, reason: error }))
+          .map((f, i) => { const w = typed[i]; return written(w) ? { ...f, request_id: w.request_id, ...(typeof w.code === 'string' ? { code: w.code } : {}) } : f; });
         return {
           extracted: Number(d.atoms_extracted ?? 0),
           skipped: Number(d.duplicates_skipped ?? 0),
           providerFailure: failures.length > 0 && itemsSucceeded === 0,
-          providerFailureClass: batchProviderFailureClass(d.aborted_global_error, typedFailures),
-          failureCount: failures.length,
+          providerFailureClass: batchProviderFailureClass(d.aborted_global_error, typedFailures.filter(f => f.request_id === undefined)),
+          failureCount: reported.length,
           failures: typedFailures,
+          writeStrikes: reported.filter(f => written(f) && typeof f.strikes === 'number').length,
           budgetSkipped: Number(d.pages_skipped_budget ?? 0) + Number(d.transcripts_skipped_budget ?? 0),
           budget: { spentUsd: Number(d.estimated_spend_usd ?? 0), capUsd: Number(d.budget_usd ?? 0) },
           inputTruncated: Number(d.input_truncated ?? 0),
+          batchPending: Number(d.model_batch_pending ?? 0),
         };
       },
       countRemaining: (signal) => countExtractAtomsBacklog(engine, extractionSourceId, { signal }),

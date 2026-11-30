@@ -12,6 +12,8 @@ Two decisions shape every gbrain lookup, and this guide covers both:
 
 To see how a specific result was ranked, or why an expected page is missing,
 see [Explaining search results](search-explain.md).
+To find every page containing a literal phrase or identifier (what you would
+otherwise grep for), use [exact search](exact-search.md): `gbrain search --exact`.
 
 ## The three mode bundles
 
@@ -179,8 +181,10 @@ Several of the knobs deserve a sentence:
   integer milliseconds, default 3000, range 500 to 30000; for example
   `gbrain config set search.cjk_keyword_deadline_ms 5000`) is the total time
   budget of hybrid search's CJK keyword arm, split between full scoring and
-  one capped retry (see [multi-language FTS](multi-language-fts.md)). A cut
-  arm reports `keyword_candidates_incomplete`; another value is refused
+  one capped retry (see [multi-language FTS](multi-language-fts.md)), and of
+  keyword-only CJK search under `search.mcp_keyword_only` (`--match keyword`
+  stays under `keyword_statement_timeout_ms` and returns no rows when cut). Either
+  cut reports `keyword_candidates_incomplete` instead of an error; another value is refused
   with exit 2.
 - **`keyword_statement_timeout_ms`** (Postgres only; config key
   `search.keyword_statement_timeout_ms`, integer milliseconds, default 8000,
@@ -201,7 +205,7 @@ Several of the knobs deserve a sentence:
   order keeps closer in-filter candidates that strict order drops; results
   are re-sorted either way. `gbrain config set search.hnsw_iterative_scan
   strict_order` restores the older mode (restart serve and autopilot: it is
-  read once per process); another value is refused with exit 2.
+  read once per engine, so once per process on a one-brain server); another value is refused with exit 2.
 
 ### Setting and resolving the mode
 
@@ -417,6 +421,7 @@ on user_asks_about(topic):
 4. **Token budget awareness.** A full page via `gbrain get` can be large. Read the search chunks first to confirm relevance before pulling the full page. "Did anyone mention the Series A?" -- search results (chunks) are probably enough. "Tell me everything about Alice" -- get the full page.
 5. **Full hybrid needs embeddings to have been run.** If `gbrain query` returns nothing but `gbrain search` finds results, the embeddings haven't been generated yet. Run the embedding pipeline first.
 6. **A populated `gbrain search` result set is not proof you found everything.** Neither verb expands by default, so synonym- and outcome-phrased matches can be missed even when a search returns plenty of hits. For "find every / all / the landscape of" questions, use `gbrain query`, adding `--expand` (one call to the configured expansion model, which needs an expansion provider) when the wording is likely to differ from the notes; expanded results are still a ranked top-K; for literal exhaustive enumeration ("list every page of type X"), use `list_pages` pagination. A nonzero count is not a completeness signal.
+7. **A remote `search` or `query` with no `limit` returns at most a few pages that matched only by meaning.** Over MCP (HTTP or stdio), every page that matched the query's words, a name, an alias or an exact identity comes back, but pages that only the vector arm found fill the result only up to `search.remote_page_cap` distinct pages in total (default 3). Without the cap, an embedding-backed search on a small brain returned most of the brain on every call, pages from other members' sources included. When the cap leaves pages out, a line after the results says how many (`_meta.retrieval.page_cap` counts them); pass `limit` for the full ranked list, which landscape and "find every" questions usually want. Local CLI calls, an explicit `limit`, paged calls, image queries and host-run subagent tool calls are never capped; a thin-client CLI call is remote, so it is capped and prints the line on stderr (pass `--limit`). Set the cap with `gbrain config set search.remote_page_cap <n>`; `0` turns it off.
 
 ### How to Verify
 

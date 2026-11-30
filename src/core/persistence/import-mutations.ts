@@ -6,9 +6,10 @@ import { isImageFilePath, type ImportResult } from '../import-file.ts';
 import { loadConfig } from '../config.ts';
 import { opError, OperationError, type OperationContext } from '../ops/contract.ts';
 import { currentSubmissionAuthority } from '../minions/submission-authority.ts';
-import { currentVerifiedLocalWriter, localHostId } from './identity.ts';
+import { currentVerifiedLocalWriter, hostIdFor } from './identity.ts';
 import { getWorktreeBinding } from './ownership.ts';
-import { SCREENING_SHARED_READS, batchSharedReads, emitFenceNotice, initializeLocalPersistence, pendingAwareResponse, preparePageAdmission, requestPrincipalForContext, withBatchAdmission } from './page-mutations.ts';
+import { SCREENING_SHARED_READS, batchSharedReads, emitFenceNotice, initializeLocalPersistence, pendingAwareResponse, preparePageAdmission, requestPrincipalForContext, withBatchAdmission,
+  withLiveSearchable } from './page-mutations.ts';
 import { admitBatch } from './page-batch.ts';
 import { writeOutcomeUnknown } from './admission-retry.ts';
 import { assertPersistenceAccepting, waitForWrites } from './service.ts';
@@ -26,6 +27,8 @@ import { pageSnapshotKey } from '../page-snapshot-batch.ts';
 import type { WorktreeBinding } from './ownership.ts';
 import type { PageSnapshot } from '../page-state/types.ts';
 import { readFix, trustedCliRequired } from '../ops/op-fix.ts';
+import { writeThroughConfigured } from './switches.ts';
+import { recordPlainDirectoryAgreement } from './plain-directory-drift.ts';
 
 /** One file of a managed import batch: its path and the source-relative path its slug is derived from. */
 export interface ManagedImportFile { filePath: string; sourcePath: string }
@@ -74,8 +77,20 @@ type PendingImport = ManagedImportIntent & { request_id: string; source_id: stri
  */
 type StoredImport = Omit<PendingImport, 'content'> & { content?: string };
 
+/**
+ * #7085: with `sync.write_through` off a page write records no worktree, and a managed import publishes only through
+ * the source's canonical owner, so every file would be admitted and then refused. The import refuses once, before any admission.
+ */
+export async function managedImportWriteThroughRefusal(engine: BrainEngine, sourceId: string): Promise<OperationError | null> {
+  if (writeThroughConfigured(await engine.getConfig('sync.write_through'))) return null;
+  return opError('owner_unavailable', 'Managed import publishes through the canonical owner, and sync.write_through is off on this brain.',
+    `Nothing was imported and no write was admitted. Copy the files into source ${sourceId}'s checkout, commit them, then run gbrain sync --source ${sourceId}.`,
+    { detail: 'disabled_by_config', retryable: false, fix: { argv: ['gbrain', 'sync', '--source', sourceId], consent: [], actor: 'agent',
+      why: `Imports the files committed in source ${sourceId}'s checkout; run it after committing them.`, requires_exclusive: false } });
+}
+
 export async function importManagedFile(engine: BrainEngine, filePath: string, sourcePath: string,
-  opts: { sourceId?: string; noEmbed?: boolean; activePack?: ImportPack; signal?: AbortSignal; slugRoot?: string } = {}): Promise<ImportResult> {
+  opts: { sourceId?: string; noEmbed?: boolean; activePack?: ImportPack; signal?: AbortSignal; slugRoot?: string; plainDirectorySync?: boolean } = {}): Promise<ImportResult> {
   const [settled] = await importManagedFiles(engine, [{ filePath, sourcePath }], opts);
   if (settled!.status === 'rejected') throw settled!.reason;
   return settled!.value;
@@ -90,7 +105,7 @@ export async function importManagedFile(engine: BrainEngine, filePath: string, s
  * there; that file and the rest import after it, as they would one by one.
  */
 export async function importManagedFiles(engine: BrainEngine, files: readonly ManagedImportFile[],
-  opts: { sourceId?: string; noEmbed?: boolean; activePack?: ImportPack; signal?: AbortSignal; slugRoot?: string } = {}): Promise<PromiseSettledResult<ImportResult>[]> {
+  opts: { sourceId?: string; noEmbed?: boolean; activePack?: ImportPack; signal?: AbortSignal; slugRoot?: string; plainDirectorySync?: boolean } = {}): Promise<PromiseSettledResult<ImportResult>[]> {
   const caller = currentSubmissionAuthority();
   if (caller && caller.kind !== 'application' || currentVerifiedLocalWriter()?.remote) {
     throw trustedCliRequired('Managed filesystem import requires the trusted local CLI.');
@@ -100,7 +115,7 @@ export async function importManagedFiles(engine: BrainEngine, files: readonly Ma
   const fail = (i: number, reason: unknown) => { settled[i] = { status: 'rejected', reason }; };
   const sourceId = opts.sourceId ?? 'default';
   const binding = await getWorktreeBinding(engine, sourceId);
-  const unowned = !binding?.local_path || binding.owner_host_id !== localHostId() || binding.state !== 'active'
+  const unowned = !binding?.local_path || binding.owner_host_id !== hostIdFor(engine) || binding.state !== 'active'
     ? opError('owner_unavailable', 'Managed import must run on the active canonical owner for the selected source.',
       `This host is not the active owner of source ${sourceId}, so nothing was imported. Run the import on the owner host that writer status names, or wait until its owner is active.`,
       { fix: readFix(`Shows source ${sourceId}'s owner host and state, read-only.`, { argv: ['gbrain', 'sources', 'writer', 'status', '--source', sourceId, '--json'] }) }) : null;
@@ -142,7 +157,7 @@ export async function importManagedFiles(engine: BrainEngine, files: readonly Ma
 
 async function importPlanned(ctx: OperationContext, binding: WorktreeBinding,
   planned: Array<{ i: number; slug: string; content?: string; bodyRef?: ManagedImportBodyRef; sourcePath: string; path: string; inputPath: string; inputHash: string; target: string }>,
-  opts: { noEmbed?: boolean; activePack?: ImportPack },
+  opts: { noEmbed?: boolean; activePack?: ImportPack; plainDirectorySync?: boolean },
   fail: (i: number, reason: unknown) => void, done: (i: number, value: ImportResult) => void): Promise<void> {
   const { engine } = ctx;
   const sourceId = binding.source_id;
@@ -152,7 +167,7 @@ async function importPlanned(ctx: OperationContext, binding: WorktreeBinding,
     principal = await requestPrincipalForContext(ctx);
   } catch (error) { for (const entry of planned) fail(entry.i, error); return; }
   const members = planned.map(entry => ({ ...entry, key: digest({ principal, incarnation: binding.source_incarnation, inputPath: entry.inputPath, sourcePath: entry.sourcePath,
-    path: entry.path, inputHash: entry.inputHash, noEmbed: !!opts.noEmbed, activePack: opts.activePack ?? null }),
+    path: entry.path, inputHash: entry.inputHash, noEmbed: !!opts.noEmbed, activePack: opts.activePack ?? null, ...(opts.plainDirectorySync ? { plainDirectorySync: true } : {}) }),
     params: undefined as PendingImport | undefined, stored: undefined as StoredImport | undefined }));
   const readPending = async (keys: string[]) => new Map((await engine.executeRaw<{ fingerprint: string; completed_keys: [StoredImport] }>(
     'SELECT fingerprint,completed_keys FROM op_checkpoints WHERE op=$1 AND fingerprint=ANY($2::text[])', [IMPORT_OP, keys])).map(row => [row.fingerprint, row.completed_keys[0]]));
@@ -185,7 +200,7 @@ async function importPlanned(ctx: OperationContext, binding: WorktreeBinding,
         const targetHash = member.target === member.inputPath ? member.inputHash : existsSync(member.target) ? sha256(readImportBytes(member.target)) : null;
         const intent: ManagedImportIntent = { kind: 'managed_file_import', slug: member.slug, ...(member.bodyRef ? { body_ref: member.bodyRef } : { content: member.content }),
           sourcePath: member.sourcePath, path: member.path,
-          inputPath: member.inputPath, inputHash: member.inputHash, targetHash,
+          inputPath: member.inputPath, inputHash: member.inputHash, targetHash, ...(opts.plainDirectorySync ? { plainDirectorySync: true as const } : {}),
           ownerEpoch: String(binding.owner_epoch), ...(snapshot ? { expected_revision: snapshot.revision } : {}),
           noEmbed: !!opts.noEmbed, ...(opts.activePack ? { activePack: opts.activePack } : {}) };
         // #5470: an import whose publication would change nothing takes no admission.
@@ -213,6 +228,9 @@ async function importPlanned(ctx: OperationContext, binding: WorktreeBinding,
       const value = outcome.value;
       done(member.i, { slug: String(value.slug), status: value.status as ImportResult['status'], chunks: Number(value.chunks ?? 0),
         ...(typeof value.error === 'string' ? { error: value.error } : {}),
+        ...(value.searchable !== undefined ? { searchable: value.searchable as ImportResult['searchable'] } : {}),
+        ...(value.searchable === 'pending' ? { projection: 'pending' as const, request_id: String(value.request_id),
+          searchable_retry_after_ms: Number(value.searchable_retry_after_ms), searchable_fix: value.searchable_fix as ImportResult['searchable_fix'] } : {}),
         ...(value.type_warning ? { type_warning: value.type_warning as ImportResult['type_warning'] } : {}) });
       return;
     }
@@ -266,14 +284,15 @@ async function submitManagedImports(ctx: OperationContext, batch: string, params
   }
   rows.sort((a, b) => a.index - b.index);
   const done = await waitForWrites(ctx.engine, rows.map(entry => entry.row), ctx.config, IMPORT_WAIT_MS * rows.length);
-  rows.forEach((entry, position) => {
+  await Promise.all(rows.map(async (entry, position) => {
     try {
-      const response = pendingAwareResponse(ctx, done[position]!);
+      // #7106: a new segmented page over 4 MiB replies at commit with `searchable: 'pending'`, read live here.
+      const response = await withLiveSearchable(ctx, pendingAwareResponse(ctx, done[position]!));
       if (entry.admitted) emitFenceNotice(ctx, response, done[position]!.slug);
       settled[entry.index] = { status: 'fulfilled', value: { ...response, ...(entry.typeWarning ? { type_warning: entry.typeWarning } : {}),
         ...(entry.slugAdvisory ? { slug_advisory: entry.slugAdvisory } : {}) } };
     } catch (reason) { settled[entry.index] = { status: 'rejected', reason }; }
-  });
+  }));
   return settled;
 }
 
@@ -294,8 +313,11 @@ async function unchangedManagedImport(ctx: OperationContext, binding: WorktreeBi
     const prepared = await prepareManagedImportMutation(ctx.engine, row, ctx.config, { snapshot });
     if ((await inspectUnchanged(ctx.engine, { prepared, snapshot, sourcePath: intent.sourcePath, databaseOnly: false })).admitReason) return false;
     await prepared.validate?.(ctx.engine);
+    if (intent.plainDirectorySync) await recordPlainDirectoryAgreement(ctx.engine, binding.source_id, binding.source_incarnation, snapshot);
     return true;
-  } catch {
+  } catch (error) {
+    // #8079: a plain-directory file that would replace a database-only edit is refused here, before any admission.
+    if (intent.plainDirectorySync && error instanceof OperationError && error.code === 'file_drift') throw error;
     return false;
   }
 }

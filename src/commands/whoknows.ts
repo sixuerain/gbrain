@@ -37,11 +37,12 @@ import type { PageReadPolicy } from '../core/types.ts';
  */
 
 import type { BrainEngine } from '../core/engine.ts';
-import type { PageType, SearchResult } from '../core/types.ts';
+import type { HybridSearchMeta, PageType, SearchResult } from '../core/types.ts';
 import { hybridSearch } from '../core/search/hybrid.ts';
 import { INTERNAL_BREADTH_SEARCH_OPTS } from '../core/search/internal-breadth.ts';
 import { loadConfig, isThinClient } from '../core/config.ts';
 import { callRemoteTool, unpackToolResult } from '../core/mcp-client.ts';
+import { rethrowCapabilityRefusal } from '../core/engine-capability-refusal.ts';
 
 export interface WhoknowsOpts extends PageReadPolicy {
   topic: string;
@@ -60,6 +61,8 @@ export interface WhoknowsOpts extends PageReadPolicy {
    * falls back to DEFAULT_TYPES (person/company).
    */
   types?: PageType[];
+  /** GBRA-200: the inner search's meta, so the op can stamp a degraded (keyword-only, cut) ranking. */
+  onMeta?: (meta: HybridSearchMeta) => void;
   /**
    * v0.34.1 (#861, D3 — P0 leak seal): scope expert candidates to a
    * single source. The op-handler at operations.ts:find_experts threads
@@ -203,6 +206,7 @@ export async function findExperts(
     excludePrivate: opts.excludePrivate,
     requireSafeChunks: opts.requireSafeChunks,
     takesHoldersAllowList: opts.takesHoldersAllowList,
+    onMeta: opts.onMeta,
   });
 
   if (results.length === 0) return [];
@@ -224,7 +228,10 @@ export async function findExperts(
     slug: c.slug,
     source_id: c.source_id ?? 'default',
   }));
-  const salienceMap = await engine.getSalienceScores(refs, opts).catch(() => new Map<string, number>());
+  const salienceMap = await engine.getSalienceScores(refs, opts).catch((e: unknown) => {
+    rethrowCapabilityRefusal(e);
+    return new Map<string, number>();
+  });
   // Admission must happen AFTER optional work: that work can race a source or
   // visibility edit. This read is required for trusted local callers too.
   const dateMap = await engine.getEffectiveDates(refs, opts);
@@ -348,7 +355,8 @@ export async function runWhoknows(
     // CLI: ctx.remote=false so the trust gate accepts the resolution.
     const { loadActivePackBestEffort, expertTypesFromPack } = await import('../core/schema-pack/index.ts');
     const fakeCtx = { engine, config: {}, logger: console, dryRun: false, remote: false, sourceId: undefined } as unknown as import('../core/operations.ts').OperationContext;
-    const pack = await loadActivePackBestEffort(fakeCtx);
+    // An engine that cannot read the pack refuses: an empty filter would print [].
+    const pack = await loadActivePackBestEffort(fakeCtx, { rethrowRefusal: true });
     const types = pack ? (expertTypesFromPack(pack.manifest) as PageType[]) : [];
     results = await findExperts(engine, {
       topic: parsed.topic,

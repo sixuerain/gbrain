@@ -1,8 +1,12 @@
-import { PAGE_MUTATION_PARAMS } from '../persistence/params.ts';
+import { PAGE_MUTATION_PARAMS, REASON_PARAM } from '../persistence/params.ts';
 import { readPolicyOpts } from './context.ts';
 import { attributeVersions, canReadWriteAttribution } from './attribution.ts';
 import { GET_VERSIONS_DEFAULT_LIMIT, GET_VERSIONS_REMOTE_MAX_LIMIT, pagingLimit, reportVersionPage } from './read-paging.ts';
 import { sanitizeRemoteBody } from '../remote-body.ts';
+import { heldRowsForCaller, worldFenceRows } from '../eligibility/fence-overlay.ts';
+import { ALL_SOURCES } from '../source-id.ts';
+import { fenceTranscriptText, quotesStored } from '../search/transcript-quote.ts';
+import { historyQuarantine } from './get-page-projection.ts';
 /**
  * Admin operation cluster — pure move from operations.ts (v0.46.x tranche 2).
  * Op consts stay module-private; `adminOperations` below lists them in
@@ -14,16 +18,21 @@ import { sanitizeRemoteBody } from '../remote-body.ts';
  */
 
 import type { Operation, OperationContext } from './contract.ts';
-import { opError } from './contract.ts';
+import { OperationError, opError } from './contract.ts';
 import { enforceClientSlugFence, sourceScopeOpts } from './context.ts';
 import { VERSION } from '../../version.ts';
 import { resolveActiveEmbeddingColumnFromEngine } from '../search/embedding-column.ts';
 import { memoizedHealth } from '../health-memo.ts';
+import { remoteReadPolicySql } from '../persistence/page-visibility.ts';
+import { worldOnlyFacts } from '../search/private-visibility.ts';
 import { LARGE_PAGES_CAPABILITY } from './get-page-body.ts';
+import { GUEST_MARKER_CAPABILITY } from '../guests/marker.ts';
 import { isSegmentedPage, pageBodyBytes } from '../page-body/page-shape.ts';
 import { openSegmentedBody } from '../page-body/read-range.ts';
 import { segmentedReadDocument } from '../page-window/segmented.ts';
 import { getVersionsKnownAsOf, KNOWN_AS_OF_PARAM, VERSIONS_DIFF_PARAM } from './known-as-of.ts';
+import type { GetVersionsOpts } from '../page-state/version-types.ts';
+import { STATS_BY_PARAMS, statsBy, wantsStatsBy } from './stats-by.ts';
 
 // --- Admin ---
 
@@ -44,14 +53,30 @@ const get_stats: Operation = {
   mutating: false,
   idempotent: true,
   outputRedaction: 'no_stored_text',
-  description: 'Brain statistics (page count, chunk count, etc.) — remote callers see counters confined to their source grant.',
-  params: {},
-  handler: async (ctx) => {
+  description: 'Brain statistics (page count, chunk count, etc.) — remote callers see counters confined to their source grant. ' +
+    'Pass by (source, type or source,type), since or collapse_aliases for live page counts per group instead, with distinct-slug totals so cross-source twins are not double counted.',
+  params: STATS_BY_PARAMS,
+  handler: async (ctx, p) => {
+    if (wantsStatsBy(p)) return statsBy(ctx, p, diagnosticScope(ctx));
     return ctx.engine.getStats(diagnosticScope(ctx));
   },
   scope: 'admin',
   cliHints: { name: 'stats' },
 };
+
+/**
+ * GBRA-431: most_connected names pages, so a remote caller sees only the ones its get_page would show (a live page
+ * of the slug in its scope that it can read). The counters stay as memoized per scope.
+ */
+async function visibleMostConnected(ctx: OperationContext, scope: { sourceId?: string; sourceIds?: string[] }, entries: Array<{ slug: string; link_count: number }>) {
+  if (ctx.remote === false || !entries?.length) return entries;
+  const sourceIds = scope.sourceIds ?? (scope.sourceId !== undefined ? [scope.sourceId] : null);
+  const rows = await ctx.engine.executeRaw<{ slug: string }>(`SELECT DISTINCT p.slug FROM pages p
+    WHERE p.slug = ANY($1::text[]) AND p.deleted_at IS NULL AND ($2::text[] IS NULL OR p.source_id = ANY($2::text[]))
+      AND ${await remoteReadPolicySql(ctx.engine, 'p')}`, [entries.map(e => e.slug), sourceIds]);
+  const visible = new Set(rows.map(r => r.slug));
+  return entries.filter(e => visible.has(e.slug));
+}
 
 const get_health: Operation = {
   name: 'get_health',
@@ -89,7 +114,7 @@ const get_health: Operation = {
     } catch {
       migrations = { error: 'ledger_unreadable' };
     }
-    return { ...health, migrations };
+    return { ...health, most_connected: await visibleMostConnected(ctx, scope, health.most_connected), migrations };
   },
   scope: 'admin',
   cliHints: { name: 'health' },
@@ -144,7 +169,7 @@ const get_brain_identity: Operation = {
       last_sync_iso: null as string | null,
       update_available,
       latest_version,
-      capabilities: [LARGE_PAGES_CAPABILITY],
+      capabilities: [LARGE_PAGES_CAPABILITY, GUEST_MARKER_CAPABILITY],
     };
   },
   scope: 'read',
@@ -176,7 +201,7 @@ const run_doctor: Operation = {
   description: 'Run brain health checks and return a structured DoctorReport (thin-client doctor surface). tier "ops": only the operational sections under a 4 s deadline; only: just the named checks.',
   params: {
     tier: { type: 'string', enum: ['ops'], description: 'ops: capacity, write failures, embedding state, sync movement, compaction, serve build and schema pack, under one 4 s deadline. Omit for the focused remote report.' },
-    only: { type: 'array', items: { type: 'string' }, description: 'Run just these checks (doctor check names, for example persistence_capacity).' },
+    only: { type: 'array', minItems: 1, items: { type: 'string' }, description: 'Run just these checks (doctor check names, for example persistence_capacity).' },
   },
   handler: async (ctx, p) => {
     if (p.tier !== undefined || p.only !== undefined) return (await import('../../commands/doctor/remote-tier.ts')).runRemoteDoctorTier(ctx, p);
@@ -197,15 +222,31 @@ const run_doctor: Operation = {
   localOnly: false,
 };
 
+/**
+ * #10586: a slug only a rename or merge alias names reads the surviving page's history, as get_page opens it. The alias
+ * is resolved by the page read get_page uses, in the caller's scope and privacy, and an exact page in the alias's source
+ * keeps the slug even when the caller cannot see it. The history read then applies every scope, privacy and readers
+ * predicate to the surviving page, so an old slug never shows more than that page's own slug would.
+ */
+async function versionsThroughAlias<B extends boolean = true>(ctx: OperationContext, slug: string, opts: GetVersionsOpts<B>) {
+  const rows = await ctx.engine.getVersions<B>(slug, opts);
+  if (rows.length > 0) return rows;
+  const snapshot = await ctx.engine.readPageSnapshot(slug, { sourceId: opts.sourceId, sourceIds: opts.sourceIds, excludePrivate: opts.excludePrivate,
+    resolveAlias: true, preserveExactIdentity: true, requireLiveSource: true });
+  const page = snapshot?.page;
+  if (!page || page.slug === slug) return rows;
+  return ctx.engine.getVersions<B>(page.slug, { ...opts, sourceId: page.source_id, sourceIds: undefined });
+}
+
 const get_versions: Operation = {
   name: 'get_versions',
   mutating: false,
   idempotent: true,
   outputRedaction: { exempt: 'full page version snapshots by slug; a page read governed by visibility like get_page (CEO-17)' },
-  description: `Page version history, newest snapshot first: metadata only (id, snapshot_at, title, type, tags, frontmatter) for the newest ${GET_VERSIONS_DEFAULT_LIMIT} versions by default. Pass include_body: true for each version's compiled_truth and timeline, and a larger limit (at most ${GET_VERSIONS_REMOTE_MAX_LIMIT} over MCP) for older versions. Trusted local and admin callers also get written_by and archived_by (who wrote each snapshot and whose write archived it). revert_version takes the id field.`,
+  description: `Page version history, newest snapshot first: metadata only (id, snapshot_at, title, type, tags, frontmatter) for the newest ${GET_VERSIONS_DEFAULT_LIMIT} versions by default. Pass include_body: true for each version's compiled_truth and timeline, and a larger limit (at most ${GET_VERSIONS_REMOTE_MAX_LIMIT} over MCP) for older versions. Trusted local and admin callers also get written_by and archived_by (who wrote each snapshot and whose write archived it). replaced_because is the reason given for the write that replaced the snapshot (null when none was given). revert_version takes the id field.`,
   params: {
     slug: { type: 'string', required: true, description: 'Slug of the page whose version history to list.' },
-    limit: { type: 'number', description: `Return only the newest N versions (a positive integer). Default ${GET_VERSIONS_DEFAULT_LIMIT}; MCP callers are capped at ${GET_VERSIONS_REMOTE_MAX_LIMIT}.` },
+    limit: { type: 'number', minimum: 1, description: `Return only the newest N versions (a positive integer). Default ${GET_VERSIONS_DEFAULT_LIMIT}; MCP callers are capped at ${GET_VERSIONS_REMOTE_MAX_LIMIT}.` },
     include_body: { type: 'boolean', description: 'true adds compiled_truth and timeline to every version. Default false (metadata only).' },
     known_as_of: { ...KNOWN_AS_OF_PARAM, description: 'Recorded time: the validity intervals this brain had recorded by this ISO 8601 instant, from the belief ledger. Not as_of, which is valid time (a date).' },
     diff: VERSIONS_DIFF_PARAM,
@@ -227,27 +268,47 @@ const get_versions: Operation = {
     };
     if (p.include_body !== true) {
       // An adapter that ignores includeBody never leaks an unsanitized body through the metadata default.
-      const metadata = page(await ctx.engine.getVersions(p.slug as string, { ...opts, includeBody: false }))
+      const metadata = page(await versionsThroughAlias(ctx, p.slug as string, { ...opts, includeBody: false }))
         .map(v => { const { compiled_truth: _b, timeline: _t, ...rest } = v as typeof v & { compiled_truth?: unknown; timeline?: unknown }; return rest; });
       const sized = [];
-      for (const v of metadata) sized.push(await remoteVersionSize(ctx, v));
+      const reason = await remoteReasons(ctx, String(p.slug), metadata);
+      for (const v of metadata) sized.push({ ...await remoteVersionSize(ctx, v), ...reason(v) });
       return canReadWriteAttribution(ctx) ? attributeVersions(ctx.engine, sized) : sized;
     }
-    const plain = page(await ctx.engine.getVersions(p.slug as string, opts));
+    const plain = page(await versionsThroughAlias(ctx, p.slug as string, opts));
     const versions = canReadWriteAttribution(ctx) ? await attributeVersions(ctx.engine, plain) : plain;
-    // Wave B: a segmented version's body is never returned whole; body_ref names its size and the windowed read.
+    // Wave B: a segmented version's body is never returned whole; body_ref names its size (no read serves an older segmented body yet, #7800).
     const out = [];
+    const snapshotTiers = ctx.remote === false || versions.length === 0 ? new Map<number, unknown>() : new Map((await ctx.engine.listVersionTrustTiers(versions.map(v => Number(v.id)))).map(r => [r.id, r.trust_tier] as const));
+    const reason = await remoteReasons(ctx, String(p.slug), versions);
+    const lives = ctx.remote === false || versions.length === 0 ? [] : await ctx.engine.executeRaw<{ id: number | string; slug: string; source_id: string; frontmatter: Record<string, unknown> }>(
+      'SELECT id, slug, source_id, frontmatter FROM pages WHERE id = ANY($1::bigint[])', [[...new Set(versions.map(v => Number(v.page_id)))]]);
+    const quarantines = new Map(lives.map(live => [Number(live.id), historyQuarantine(ctx, live)] as const));
     for (const v of versions) {
+      const quarantined = quarantines.get(Number(v.page_id))?.(v.frontmatter as Record<string, unknown> | null) ?? null;
+      if (quarantined?.body_omitted) {
+        const { compiled_truth: _b, timeline: _t, ...rest } = v;
+        out.push({ ...rest, ...reason(v), quarantined });
+        continue;
+      }
       if (isSegmentedPage(v)) {
         const sized = await remoteVersionSize(ctx, v);
         const { compiled_truth: _b, timeline: _t, ...rest } = sized;
-        out.push({ ...rest, body_ref: { version_id: v.id, total_bytes: 'total_bytes' in sized ? sized.total_bytes : pageBodyBytes(v),
-          read: { tool: 'get_page', arguments: { slug: p.slug, version_id: v.id, body: 'window' } } } });
+        out.push({ ...rest, ...reason(v), ...('body_unreadable' in sized ? {} : { body_ref: { version_id: v.id, total_bytes: 'total_bytes' in sized ? sized.total_bytes : pageBodyBytes(v) } }) });
         continue;
       }
       if (ctx.remote === false) { out.push(v); continue; }
-      out.push({ ...v, compiled_truth: sanitizeRemoteBody(v.compiled_truth),
-        ...(typeof v.timeline === 'string' ? { timeline: sanitizeRemoteBody(v.timeline) } : {}) });
+      // #8042: a third-party page's version reaches an untrusted reader quoted, as get_page's current body does;
+      // GST-687: so does one whose snapshot tier is below the owner's (a version with no snapshot reads as unknown).
+      const quote = quotesStored(v.type, snapshotTiers.get(Number(v.id)));
+      const live = lives.find(l => Number(l.id) === Number(v.page_id));
+      const sourceId = live?.source_id ?? (ctx.sourceId === ALL_SOURCES ? undefined : ctx.sourceId);
+      const omitRows = sourceId !== undefined
+        ? await heldRowsForCaller(ctx.engine, ctx.remote, { sourceId, slug: live?.slug ?? String(p.slug), compiled_truth: v.compiled_truth, timeline: v.timeline })
+        : worldOnlyFacts(ctx.remote) ? new Set([...worldFenceRows(v.compiled_truth), ...worldFenceRows(v.timeline)].map(row => row.rowNum)) : undefined;
+      const body = (text: string) => { const clean = sanitizeRemoteBody(text, { omitRows }); return quote && clean ? fenceTranscriptText(clean, String(p.slug)) : clean; };
+      out.push({ ...v, compiled_truth: body(v.compiled_truth), ...reason(v),
+        ...(typeof v.timeline === 'string' ? { timeline: body(v.timeline) } : {}), ...(quote ? { quoted: 'transcript' } : {}) });
     }
     return out;
   },
@@ -256,15 +317,40 @@ const get_versions: Operation = {
 };
 
 /**
+ * GBRA-217: a remote reader's `replaced_because` goes through the same sanitizer as the version bodies. GBRA-286
+ * (#8042, GST-687): it is quoted when the write that gave it (the next snapshot, or the live page when none) is of a
+ * third-party type or below the owner's tier, as that write's text is. A trusted local reader gets it as stored.
+ */
+async function remoteReasons(ctx: OperationContext, slug: string, versions: ReadonlyArray<{ id: number; replaced_because?: string | null }>):
+  Promise<(v: { id: number; replaced_because?: string | null }) => { replaced_because?: string }> {
+  const ids = versions.filter(v => typeof v.replaced_because === 'string').map(v => Number(v.id));
+  if (ctx.remote === false || ids.length === 0) return () => ({});
+  const writers = new Map((await ctx.engine.listVersionReasonWriters(ids)).map(r => [r.id, r] as const));
+  return v => {
+    if (typeof v.replaced_because !== 'string') return {};
+    const clean = sanitizeRemoteBody(v.replaced_because);
+    const writer = writers.get(Number(v.id));
+    return { replaced_because: clean && quotesStored(writer?.type, writer?.tier) ? fenceTranscriptText(clean, slug) : clean };
+  };
+}
+
+/**
  * A segmented version as a remote caller sees it: the size of its read projection (`total_bytes`, what get_page reports
  * for a segmented page), never the stored body_bytes, whose difference would say how much text the projection hides.
+ * #10002: a version whose generation's rows no longer tile (repair segmented-tiling keeps the damaged generation as a
+ * version) is listed with `body_unreadable: true` and no size, instead of refusing the whole list.
  */
 async function remoteVersionSize<V extends { page_id: number; body_storage?: string; body_generation?: number; body_bytes?: number }>(ctx: OperationContext, v: V):
-  Promise<V | Omit<V, 'body_bytes'> & { total_bytes: number }> {
+  Promise<V | Omit<V, 'body_bytes'> & ({ total_bytes: number } | { body_unreadable: true })> {
   if (ctx.remote === false || v.body_storage !== 'segmented') return v;
   const { body_bytes: _stored, ...rest } = v;
-  const body = await openSegmentedBody(ctx.engine, { pageId: v.page_id, generation: v.body_generation });
-  return { ...rest, total_bytes: (await segmentedReadDocument(ctx.engine, body)).total };
+  try {
+    const body = await openSegmentedBody(ctx.engine, { pageId: v.page_id, generation: v.body_generation, hideHeld: worldOnlyFacts(ctx.remote) });
+    return { ...rest, total_bytes: (await segmentedReadDocument(ctx.engine, body)).total };
+  } catch (error) {
+    if (error instanceof OperationError && error.code === 'page_body_rows_unreadable') return { ...rest, body_unreadable: true };
+    throw error;
+  }
 }
 
 const revert_version: Operation = {
@@ -276,6 +362,7 @@ const revert_version: Operation = {
     ...PAGE_MUTATION_PARAMS,
     slug: { type: 'string', required: true, description: 'Slug of the page to revert.' },
     version_id: { type: 'number', required: true, description: 'Numeric version id to revert to, as returned by get_versions. Not a version NUMBER offset — pass the id field.' },
+    reason: REASON_PARAM,
   },
   mutating: true,
   scope: 'write',

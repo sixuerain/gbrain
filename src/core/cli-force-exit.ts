@@ -64,8 +64,10 @@ import {
   pgliteCloseTimeoutMs,
   SINK_DRAIN_TIMEOUT_MS,
 } from './background-work.ts';
-import { POOL_END_TIMEOUT_SECONDS } from './db.ts';
+import { POOL_END_TIMEOUT_SECONDS } from './pool-end-timeout.ts';
+import { jsonDocumentDelegated, jsonReaderClosedPipe } from './json-document-delegation.ts';
 import { parseGlobalFlags } from './cli-options.ts';
+import { setInterruptedDocumentWriter, slowReadElapsedMs, withReadMeta } from './read-heartbeat.ts';
 
 const DAEMON_COMMANDS: ReadonlySet<string> = new Set(['serve']);
 
@@ -723,7 +725,18 @@ export function drainStdoutQueueSync(deadlineMs: number = resolveStdoutDrainDead
  * (EAGAIN mid-payload) or a prior in-flight write defers to the async tail,
  * preserving order.
  */
+let stdoutCapture: ((text: string) => void) | null = null;
+
+/** GST-2476 G2: while set, every fd-1 write this module makes goes to the capture instead (enforced member mode withholds an allowed command's output). */
+export function setStdoutCapture(capture: ((text: string) => void) | null): void {
+  stdoutCapture = capture;
+}
+
 function chainStdoutWrite(data: string | Uint8Array, encoding?: BufferEncoding): Promise<void> {
+  if (stdoutCapture) {
+    stdoutCapture(typeof data === 'string' ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('utf8'));
+    return Promise.resolve();
+  }
   const buf =
     typeof data === 'string'
       ? Buffer.from(data, encoding ?? 'utf8')
@@ -759,6 +772,11 @@ export function installStdoutPipeDelivery(opts: { json?: 'document' | 'ndjson' }
   if (process.stdout.isTTY && !opts.json) return;
   stdoutInterposed = true;
   jsonGuardMode = opts.json ?? null;
+  setInterruptedDocumentWriter(doc => {
+    if (jsonDocumentWritten) return;
+    jsonDocumentWritten = true;
+    void chainStdoutWrite(`${JSON.stringify(doc, null, jsonGuardMode === 'ndjson' ? undefined : 2)}\n`).catch(() => { /* fd 1 gone */ });
+  });
   const toStderr = (data: string | Uint8Array, encoding?: BufferEncoding): Promise<void> => {
     try { process.stderr.write(typeof data === 'string' ? Buffer.from(data, encoding ?? 'utf8') : data); } catch { /* best effort */ }
     return Promise.resolve();
@@ -827,20 +845,25 @@ export function noteRenderedErrorCode(code: string): void {
 }
 
 function writeJsonFallbackIfMissing(exitCode: number): void {
-  if (!jsonGuardMode || jsonDocumentWritten) return;
+  if (!jsonGuardMode || jsonDocumentWritten || jsonDocumentDelegated()) return;
   if (exitCode === 0) {
     // Exit 0 with no document is a bug in the command (D5 fails it); log it, never invent a result.
     // An NDJSON stream may legitimately be empty (e.g. `eval export` with no rows).
-    if (jsonGuardMode === 'document') recordJsonDocumentMissing();
+    // #10548: a reader that closed the pipe cut the run off; that is not a command that printed nothing.
+    if (jsonGuardMode === 'document' && !jsonReaderClosedPipe()) recordJsonDocumentMissing();
     return;
   }
   jsonDocumentWritten = true;
+  // 129/130/143: a signal stopped the command before its result; say so, so a harness timeout never reads as empty.
+  const signalled = exitCode === 129 || exitCode === 130 || exitCode === 143;
   const doc = {
     ...(jsonGuardMode === 'ndjson' ? { status: 'error' } : {}),
-    error: 'command_failed',
-    code: lastRenderedErrorCode ?? 'command_failed',
-    message: `The command exited with status ${exitCode} without writing its JSON result.`,
-    suggestion: 'Re-run without --json to read the error on stderr, or run `gbrain doctor --json`.',
+    error: signalled ? 'interrupted' : 'command_failed',
+    code: signalled ? 'interrupted' : lastRenderedErrorCode ?? 'command_failed',
+    message: signalled ? `The command was interrupted by a signal (exit ${exitCode}) before it wrote its JSON result. Nothing was read, so this is not an empty result.`
+      : `The command exited with status ${exitCode} without writing its JSON result.`,
+    suggestion: signalled ? 'Re-run the same command with a longer timeout; large brains can take minutes.'
+      : 'Re-run without --json to read the error on stderr, or run `gbrain doctor --json`.',
     exit_code: exitCode,
     contract_version: 1,
   };
@@ -875,7 +898,15 @@ function recordJsonDocumentMissing(): void {
  */
 export async function writeStdoutFinal(output: string): Promise<void> {
   jsonDocumentWritten = true;
-  await chainStdoutWrite(output);
+  await chainStdoutWrite(jsonGuardMode === 'document' && slowReadElapsedMs() !== null ? withReadMetaText(output) : output);
+}
+
+/** A slow read's document text with `elapsed_ms` and `complete` (read-heartbeat.ts), in the text's own indentation. */
+function withReadMetaText(output: string): string {
+  let doc: unknown;
+  try { doc = JSON.parse(output); } catch { return output; }
+  const indent = /^\{\n( +)"/.exec(output)?.[1]?.length;
+  return `${JSON.stringify(withReadMeta(doc), null, indent)}${output.endsWith('\n') ? '\n' : ''}`;
 }
 
 /**

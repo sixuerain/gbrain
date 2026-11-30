@@ -11,7 +11,7 @@
  * What it watches: managed sources whose worktree this host owns, and classic sources whose last sync ran on this host
  * (sync_notifier_sources.syncer_host_id) or that GBRAIN_NOTIFIER_CLASSIC_SOURCES binds here; any other source is
  * skipped with a reason. HEAD is watched while `sync.on_commit` is on and the source is not listed in
- * `sync.on_commit.sources` (the exclusion list); wanted markers (sync trigger, webhook, busy delegated syncs) are
+ * `sync.on_commit.sources` (the exclusion list) and its `config.syncEnabled` is not false; wanted markers (sync trigger, webhook, busy delegated syncs) are
  * drained regardless of the flag. It never pulls on its own: a commit-triggered run imports the checkout's HEAD.
  *
  * Detection: fs.watch on the git dirs (notifier/detect.ts) brings the next poll forward; the async rev-parse poll every
@@ -56,10 +56,14 @@ export interface NotifierSource {
   commonDir?: string | null;
   lastCommit: string | null;
   kind?: 'managed' | 'classic';
+  /** `config.syncEnabled=false`: HEAD is not watched and no owed run restarts it; an explicit wanted marker runs once, and a failed run waits
+   * (operator_blocked, `sync_disabled`) for a new request instead of being retried. */
+  syncDisabled?: boolean;
 }
 export interface SkippedSource { sourceId: string; reason: string }
 export type StartResult = { jobId: string } | { busy: true } | { refused: string };
-export interface JobStatus { state: 'running' | 'aborting' | 'done' | 'error'; outcome?: 'synced' | 'resumable' | 'blocked'; reason?: string; error?: string }
+/** `committed`: the run wrote pages or advanced its cursor (GBRA-133 PR 3a), which is progress even while `last_commit` stays put. */
+export interface JobStatus { state: 'running' | 'aborting' | 'done' | 'error'; outcome?: 'synced' | 'resumable' | 'blocked'; reason?: string; error?: string; committed?: boolean }
 export interface StartRequest { intent: MarkerIntent; sliceSeconds: number | null; first: boolean }
 
 /** A recorded scheduling decision (tests and the notifier block read these instead of wall-clock timing). */
@@ -109,7 +113,8 @@ export interface CommitNotifierOptions {
   revParse: (root: string) => Promise<string>;
   quiet?: (source: NotifierSource) => boolean;
   syncRunning?: () => boolean | Promise<boolean>;
-  drainHeld?: (sourceId: string) => Promise<boolean>;
+  /** Whether another process holds the source's drain lease; `stalled` when that holder made no commit or cursor save for the stall window. */
+  drainHeld?: (sourceId: string) => Promise<boolean | 'stalled'>;
   startSync: (sourceId: string, req: StartRequest) => Promise<StartResult>;
   jobStatus: (jobId: string) => JobStatus | null;
   watch?: (source: NotifierSource, onChange: () => void) => (() => void) | null;
@@ -210,6 +215,8 @@ function notifierKit(opts: CommitNotifierOptions) {
     logged.add(key);
     log(line);
   };
+  /** A source that made progress logs its next stall again. */
+  const forgetLog = (key: string) => { logged.delete(key); };
   const guard = async <T>(what: string, fn: () => Promise<T>, fallback: T): Promise<T> => {
     try { return await fn(); } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -222,13 +229,14 @@ function notifierKit(opts: CommitNotifierOptions) {
     decisions.push({ at: now(), source, decision, ...extra });
     if (decisions.length > DECISIONS_CAP) decisions.splice(0, decisions.length - DECISIONS_CAP);
   };
-  return { pollMs, quietMs, heartbeatMs, leaseMs, cap, now, pid, ownerId, forcePoll, setTimer, clearTimer, log, logOnce, guard, decisions, decide };
+  return { pollMs, quietMs, heartbeatMs, leaseMs, cap, now, pid, ownerId, forcePoll, setTimer, clearTimer, log, logOnce, forgetLog, guard, decisions, decide };
 }
 
 const closeWatch = (rt: Rt) => { if (rt.watchClose) { try { rt.watchClose(); } catch { /* best effort */ } rt.watchClose = null; } };
 const mode = (rt: Rt): DetectionMode => rt.watchClose ? 'watch' : 'poll';
 const markerKey = (rt: Rt) => `${rt.head ?? ''}|${rt.markers.map(m => `${m.intent}:${m.generation}`).join(',')}`;
-const due = (rt: Rt) => (rt.watched && !!rt.head && rt.head !== rt.lastCommit) || rt.markers.length > 0;
+// GST-2515: an unwatched source (sync.on_commit off) has no HEAD to compare, so a run it owes (retry, or due after a resume or restart) keeps it due after its marker is gone.
+const due = (rt: Rt) => (rt.watched && !!rt.head && rt.head !== rt.lastCommit) || rt.markers.length > 0 || (!rt.watched && !rt.syncDisabled && (rt.state === 'retry' || rt.state === 'due'));
 
 /** Merges a fresh source listing into the runtime map (a moved root starts over); returns the sources new to it. */
 function mergeListed(sources: Map<string, Rt>, rows: NotifierSource[]): Rt[] {
@@ -237,7 +245,7 @@ function mergeListed(sources: Map<string, Rt>, rows: NotifierSource[]): Rt[] {
   for (const s of rows) {
     seen.add(s.sourceId);
     const prior = sources.get(s.sourceId);
-    if (prior && prior.root === s.root) { prior.gitDir = s.gitDir; prior.commonDir = s.commonDir ?? null; prior.lastCommit = s.lastCommit; prior.kind = s.kind; continue; }
+    if (prior && prior.root === s.root) { prior.gitDir = s.gitDir; prior.commonDir = s.commonDir ?? null; prior.lastCommit = s.lastCommit; prior.kind = s.kind; prior.syncDisabled = s.syncDisabled; continue; }
     if (prior) closeWatch(prior);
     const rt: Rt = { ...s, head: null, watched: false, watchClose: null, coverageKey: null, lastStartAt: -Infinity, forwarded: null,
       state: 'idle', attempts: 0, nextRetryAt: 0, blockedKey: null, markers: [], started: false };
@@ -251,12 +259,13 @@ function mergeListed(sources: Map<string, Rt>, rows: NotifierSource[]): Rt[] {
 /** The intent a start asks for (full over pull over freshness) and its time slice. */
 function startPlan(rt: Rt, candidates: number, opts: Pick<CommitNotifierOptions, 'firstSliceSeconds' | 'sliceSeconds'>): { intent: MarkerIntent; first: boolean; slice: number | null } {
   const intent: MarkerIntent = rt.markers.some(m => m.intent === 'full') ? 'full' : rt.markers.some(m => m.intent === 'pull') ? 'pull' : 'freshness';
-  const first = !rt.started;
+  // GST-2515: the durable attempt count, not this process's memory, says whether an earlier attempt advanced nothing.
+  const first = !rt.started && rt.attempts === 0;
   const slice = first && opts.firstSliceSeconds !== undefined && rt.kind !== 'classic' ? opts.firstSliceSeconds : candidates > 1 ? (opts.sliceSeconds ?? null) : null;
   return { intent, first, slice };
 }
 
-/** The durable state survives the resident: a restart resumes attempts, the next retry and a blocked run. */
+/** The durable state survives the resident: a restart resumes attempts, the next retry and a blocked run; so does a standby that becomes the owner (GST-2515: its own states date from its start). */
 function restoreStates(sources: Map<string, Rt>, states: NotifierSourceRow[], nowMs: number): void {
   for (const row of states) {
     const rt = sources.get(row.source_id);
@@ -285,8 +294,20 @@ function snapshotSource(rt: Rt, now: number): NotifierSourceSnapshot {
     markers: rt.markers.map(m => ({ intent: m.intent, generation: m.generation })) };
 }
 
+/** Each source's wanted markers that no live queued job already covers; an unreadable marker table keeps the last read. */
+async function readOwedMarkers(opts: CommitNotifierOptions, guard: ReturnType<typeof notifierKit>['guard'], sources: Map<string, Rt>): Promise<void> {
+  const ids = [...sources.keys()];
+  const markers = ids.length ? await guard('reading wanted markers', () => opts.store.dueMarkers(ids), null) : [];
+  if (!markers) return;
+  const jobIds = markers.flatMap(m => m.job_id === null ? [] : [m.job_id]);
+  const live = jobIds.length ? await guard('reading queued sync jobs', () => opts.store.liveJobs(jobIds), new Set<number>()) : new Set<number>();
+  // A managed source never pulls: its pull markers (a push webhook) wait for gbrain sources refresh, not for this loop.
+  for (const rt of sources.values()) rt.markers = markers.filter(m => m.source_id === rt.sourceId && (m.job_id === null || !live.has(m.job_id))
+    && !(m.intent === 'pull' && rt.kind === 'managed'));
+}
+
 export function startCommitNotifier(opts: CommitNotifierOptions): CommitNotifier {
-  const { pollMs, quietMs, heartbeatMs, leaseMs, cap, now, pid, ownerId, forcePoll, setTimer, clearTimer, log, logOnce, guard, decisions, decide } = notifierKit(opts);
+  const { pollMs, quietMs, heartbeatMs, leaseMs, cap, now, pid, ownerId, forcePoll, setTimer, clearTimer, log, logOnce, forgetLog, guard, decisions, decide } = notifierKit(opts);
 
   let enabled = false;
   let excluded = new Set<string>();
@@ -348,7 +369,7 @@ export function startCommitNotifier(opts: CommitNotifierOptions): CommitNotifier
       const states = await guard('reading the notifier states', () => opts.store.readStates(fresh.map(r => r.sourceId)), [] as NotifierSourceRow[]);
       restoreStates(sources, states, now());
     }
-    for (const rt of sources.values()) rt.watched = enabled && !excluded.has(rt.sourceId);
+    for (const rt of fresh) rt.watched = enabled && !excluded.has(rt.sourceId) && !rt.syncDisabled;
     for (const rt of sources.values()) {
       if (stopped) return;
       if (!rt.watched || forcePoll || !opts.watch) { if (!rt.watched) closeWatch(rt); continue; }
@@ -360,6 +381,7 @@ export function startCommitNotifier(opts: CommitNotifierOptions): CommitNotifier
   };
 
   const ownership = async () => {
+    if (stopped) return;
     const r = await guard('claiming the notifier lease', () => opts.store.claimLease({ hostId: opts.hostId, ownerId, kind: opts.resident, pid, leaseMs }), undefined);
     if (r === undefined) return;
     if (r === null) { leased = false; if (!owner) { owner = true; log(`owner of this host's notifier (${opts.resident})`); } return; }
@@ -387,6 +409,7 @@ export function startCommitNotifier(opts: CommitNotifierOptions): CommitNotifier
   };
 
   const failure = async (rt: Rt, code: string, message: string, progressed: boolean) => {
+    if (rt.syncDisabled) { rt.blockedKey = markerKey(rt); await transition(rt, { state: 'operator_blocked', reason: 'sync_disabled', firstDue: 'keep', progress: progressed, error: { code, message, tracePath: trace(rt, { event: 'failure', code, error: message }) } }); decide(rt.sourceId, 'operator_blocked', { detail: code }); return; }
     const { attempts, wait, stalled } = retryPlan(rt.attempts, progressed);
     const tracePath = trace(rt, { event: 'failure', code, error: message, attempts, next_retry_ms: wait, stalled });
     await transition(rt, { state: 'retry', reason: stalled ? 'notifier_stalled' : code, firstDue: 'keep', attempts, nextRetryInMs: wait, progress: progressed,
@@ -403,7 +426,8 @@ export function startCommitNotifier(opts: CommitNotifierOptions): CommitNotifier
     if (!rt) return;
     const lastCommit = await guard(`reading the last synced commit of ${rt.sourceId}`, () => opts.lastCommit(rt.sourceId), rt.lastCommit);
     rt.lastCommit = lastCommit;
-    const progressed = lastCommit !== job.lastCommit;
+    const progressed = lastCommit !== job.lastCommit || st?.committed === true;
+    if (progressed) forgetLog(`stalled\u0000${rt.sourceId}`);
     if (st?.state === 'done' && st.outcome === 'blocked') {
       rt.blockedKey = markerKey(rt);
       const tracePath = trace(rt, { event: 'blocked', reason: st.reason ?? null });
@@ -462,7 +486,9 @@ export function startCommitNotifier(opts: CommitNotifierOptions): CommitNotifier
         decide(rt.sourceId, 'converged', { detail: 'covered by another run' });
         continue;
       }
-      if (opts.drainHeld && await guard(`reading the drain lease of ${rt.sourceId}`, () => opts.drainHeld!(rt.sourceId), true)) { decide(rt.sourceId, 'defer_drain_lease'); continue; }
+      // GBRA-133 PR 3a: a holder that commits nothing is a failed attempt, so the retry tiers run to notifier_stalled (a foreground sync follows it and takes over).
+      const held = opts.drainHeld ? await guard(`reading the drain lease of ${rt.sourceId}`, () => opts.drainHeld!(rt.sourceId), true) : false;
+      if (held) { if (held === 'stalled') await failure(rt, 'drain_holder_stalled', 'the process holding the drain lease has made no commit or cursor save for 5 minutes', false); else decide(rt.sourceId, 'defer_drain_lease'); continue; }
       if (opts.syncRunning && await opts.syncRunning()) { decide(rt.sourceId, 'defer_busy'); return; }
       if (leased && fence !== null && !await guard('checking the notifier lease', () => opts.store.holdsLease(opts.hostId, ownerId, fence!), false)) {
         owner = false; fence = null; decide(rt.sourceId, 'not_owner');
@@ -481,7 +507,7 @@ export function startCommitNotifier(opts: CommitNotifierOptions): CommitNotifier
       running.set(rt.sourceId, { id: start.jobId, sourceId: rt.sourceId, head: rt.head, lastCommit: rt.lastCommit, intent, markers });
       await transition(rt, { state: 'running', firstDue: 'keep' });
       decide(rt.sourceId, 'start', { detail: `${intent}${slice ? ` slice ${slice}s` : ''}` });
-      log(`${rt.sourceId}: ${intent === 'freshness' ? `HEAD moved to ${short(rt.head)} (last synced ${short(rt.lastCommit)})` : `a ${intent} request is pending`}; started ${rt.kind === 'classic' ? 'classic' : 'managed'} sync job ${start.jobId}`);
+      log(`${rt.sourceId}: ${intent === 'freshness' && rt.head ? `HEAD moved to ${short(rt.head)} (last synced ${short(rt.lastCommit)})` : rt.markers.length ? `a ${intent} request is pending` : 'retrying an unfinished run'}; started ${rt.kind === 'classic' ? 'classic' : 'managed'} sync job ${start.jobId}`);
     }
   };
 
@@ -500,12 +526,11 @@ export function startCommitNotifier(opts: CommitNotifierOptions): CommitNotifier
       }
     }
     if (stopped) return;
-    if (t - leaseAt >= heartbeatMs) { leaseAt = t; await ownership(); }
+    if (t - leaseAt >= heartbeatMs) { leaseAt = t; const was = owner; await ownership(); if (owner && !was && sources.size) restoreStates(sources, await guard('reading the notifier states', () => opts.store.readStates([...sources.keys()]), []), now()); }
     if (t - listedAt >= LIST_EVERY_MS) { listedAt = t; await refreshSources(); }
     if (stopped) return;
     for (const rt of sources.values()) {
-      const w = enabled && !excluded.has(rt.sourceId);
-      if (w !== rt.watched) { rt.watched = w; if (!w) closeWatch(rt); else listedAt = -Infinity; }
+      const w = enabled && !excluded.has(rt.sourceId) && !rt.syncDisabled; if (w !== rt.watched) { rt.watched = w; if (w) listedAt = -Infinity; else closeWatch(rt); } else if (!rt.syncDisabled) continue; if (!w && (rt.state === 'retry' || rt.state === 'due') && !rt.markers.length) await transition(rt, { state: 'idle', reason: null, firstDue: 'clear', attempts: 0, error: null });
     }
     const wasNudged = nudged;
     nudged = false;
@@ -531,15 +556,7 @@ export function startCommitNotifier(opts: CommitNotifierOptions): CommitNotifier
     if (wasNudged || firstPass || t - markersAt >= MARKER_SCAN_MS) {
       markersAt = t;
       firstPass = false;
-      const ids = [...sources.keys()];
-      const markers = ids.length ? await guard('reading wanted markers', () => opts.store.dueMarkers(ids), null) : [];
-      if (markers) {
-        const jobIds = markers.flatMap(m => m.job_id === null ? [] : [m.job_id]);
-        const live = jobIds.length ? await guard('reading queued sync jobs', () => opts.store.liveJobs(jobIds), new Set<number>()) : new Set<number>();
-        // A managed source never pulls: its pull markers (a push webhook) wait for gbrain sources refresh, not for this loop.
-        for (const rt of sources.values()) rt.markers = markers.filter(m => m.source_id === rt.sourceId && (m.job_id === null || !live.has(m.job_id))
-          && !(m.intent === 'pull' && rt.kind === 'managed'));
-      }
+      await readOwedMarkers(opts, guard, sources);
     }
     for (const job of [...running.values()]) {
       const st = opts.jobStatus(job.id);
@@ -577,11 +594,15 @@ export function startCommitNotifier(opts: CommitNotifierOptions): CommitNotifier
         if (nudgeTimer !== null) clearTimer(nudgeTimer);
         closeAllWatches();
       }
+      // Hand the lease over before settling: a stop on a termination signal has a short cleanup deadline, and a step
+      // still in flight re-checks the lease before any start (and claims nothing once stopped).
+      const release = () => owner && leased ? guard('releasing the notifier lease', () => opts.store.releaseLease(opts.hostId, ownerId), undefined) : undefined;
+      await release();
       if (inflight) {
         await settleWithin(inflight, STOP_SETTLE_MS);
         closeAllWatches();
+        await release();
       }
-      if (owner && leased) await guard('releasing the notifier lease', () => opts.store.releaseLease(opts.hostId, ownerId), undefined);
     },
   };
 }

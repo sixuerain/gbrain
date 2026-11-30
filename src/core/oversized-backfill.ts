@@ -43,6 +43,7 @@ import { currentEmbeddingSignature } from './embedding.ts';
 import { budgetLimitedReport } from './held-embedding.ts';
 import type { PageType } from './types.ts';
 import { materializedSnapshot } from './persistence/segmented-apply.ts';
+import { verifiedContentAuthor } from './persistence/content-author-schema.ts';
 
 /** The `page_embedding_budget.reason` a backfilled large page waits under. */
 export const BACKFILL_HOLD_REASON = 'upgrade_backfill';
@@ -105,23 +106,42 @@ async function reindexPage(engine: BrainEngine, page: Candidate, managed: boolea
   if (!snapshot || snapshot.page.id !== page.id) return;
   const fm = { ...((snapshot.page.frontmatter ?? {}) as Record<string, unknown>) };
   if ((fm[EMBED_SKIP_KEY] as { reason?: unknown } | undefined)?.reason !== 'oversized') return;
+  let prior: { state: string; reason: string | null } | null | undefined;
   if (!overBlock) {
     delete fm[EMBED_SKIP_KEY];
     if ((fm[CONTENT_FLAG_KEY] as { reason?: unknown } | undefined)?.reason === 'oversized') delete fm[CONTENT_FLAG_KEY];
-    if (isLargePageBytes(page.bytes)) await holdPageEmbedding(engine, page.id, BACKFILL_HOLD_REASON);
+    if (isLargePageBytes(page.bytes)) {
+      [prior = null] = await engine.executeRaw<{ state: string; reason: string | null }>('SELECT state, reason FROM page_embedding_budget WHERE page_id = $1', [page.id]);
+      await holdPageEmbedding(engine, page.id, BACKFILL_HOLD_REASON);
+    }
   }
+  try {
+    await rewritePage(engine, page, snapshot, fm, managed);
+  } catch (error) {
+    // #7185: a rewrite that did not land keeps the marker, so the hold placed for it would wait on nothing; put the row back.
+    if (prior === null) await engine.executeRaw('DELETE FROM page_embedding_budget WHERE page_id = $1', [page.id]);
+    else if (prior) await engine.executeRaw('UPDATE page_embedding_budget SET state = $2, reason = $3, updated_at = now() WHERE page_id = $1', [page.id, prior.state, prior.reason]);
+    throw error;
+  }
+}
+
+async function rewritePage(engine: BrainEngine, page: Candidate, snapshot: NonNullable<Awaited<ReturnType<typeof materializedSnapshot>>>, fm: Record<string, unknown>, managed: boolean): Promise<void> {
   const markdown = serializeMarkdown(fm, snapshot.page.compiled_truth ?? '', snapshot.page.timeline ?? '', {
     type: (snapshot.page.type as PageType) ?? 'note', title: snapshot.page.title ?? '', tags: snapshot.tags,
   });
+  // GST-4056: only the oversized marker changes, so the page keeps the verified author of the snapshot's text, and the
+  // rewrite lands only on that revision.
+  const author = await verifiedContentAuthor(engine, page.id, snapshot.revision);
   if (!managed) {
-    await importFromContent(engine, page.slug, markdown, { sourceId: page.source_id, noEmbed: true, forceRechunk: true, preserveGateMarkers: true });
+    await importFromContent(engine, page.slug, markdown, { sourceId: page.source_id, noEmbed: true, forceRechunk: true, preserveGateMarkers: true, content_author: author,
+      expectedBaseRevision: snapshot.revision });
     return;
   }
   const config = loadConfig() ?? { engine: engine.kind };
   const ctx = { engine, config, remote: false, dryRun: false, sourceId: page.source_id, writeWaitMs: resolveCliWriteWaitMs({ config }),
     logger: { info: () => {}, warn: (m: string) => console.error(m), error: (m: string) => console.error(m) } } as unknown as OperationContext;
   await submitPageMutation(ctx, { operation: 'put_page', managedFileImport: true, params: { slug: page.slug, source_id: page.source_id, content: markdown,
-    kind: 'managed_quarantine_clear', expected_revision: snapshot.revision, request_id: randomUUID() } });
+    kind: 'managed_quarantine_clear', expected_revision: snapshot.revision, request_id: randomUUID(), ...(author ? { content_author: author } : {}) } });
 }
 
 export async function runOversizedBackfill(engine: BrainEngine, opts: {

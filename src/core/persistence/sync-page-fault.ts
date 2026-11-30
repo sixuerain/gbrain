@@ -36,7 +36,7 @@ import { readSyncFile, syncGitPath, type SyncDiscovery, type SyncEntry, type Syn
 import { readTreeBlobs } from './sync-blobs.ts';
 import type { SyncIntent } from './sync-prepare.ts';
 import type { HeldEntry } from './sync-screen.ts';
-import type { GitHoldMeta, GitHoldRecord, PageWriteFailureMeta } from './sync-holds.ts';
+import { FILE_DRIFT_VERSION, type GitHoldMeta, type GitHoldRecord, type PageWriteFailureMeta } from './sync-holds.ts';
 import { classifyTerminal } from './terminal-classify.ts';
 import { VERSION } from '../../version.ts';
 import { concurrentWriteHold, concurrentWriteProof } from './sync-concurrent-write.ts';
@@ -44,7 +44,7 @@ import { KEEP_DISK_ABANDONED_PREFIX } from './verb-errors.ts';
 
 export { HOLD_ATTEMPTS_NEEDS_HUMAN } from './sync-fault-class.ts';
 
-type HoldEntry = Pick<SyncEntry, 'path' | 'sourcePath' | 'working' | 'renameFrom' | 'renameHeld' | 'action'>;
+type HoldEntry = Pick<SyncEntry, 'path' | 'sourcePath' | 'working' | 'renameFrom' | 'renameHeld' | 'action' | 'driftHistoryUnread'>;
 
 /**
  * The working-tree bytes of `path` when they are exactly what HEAD commits for it (their blob id equals
@@ -145,13 +145,17 @@ function base(entry: HoldEntry, slug: string, pageId: number | null, code: 'conc
  * page revision changes.
  */
 export function fileDriftHold(entry: HoldEntry, slug: string, pageId: number | null, intent: Pick<SyncIntent, 'content' | 'blobOid'>,
-  observed: { sides: 'database' | 'both' | 'unknown'; revision: string | null; proof: PageChangeProof | null; sharedOrigin: boolean }): HeldEntry {
+  observed: { sides: 'database' | 'both' | 'unknown'; revision: string | null; proof: PageChangeProof | null; sharedOrigin: boolean; baseline?: string | null }): HeldEntry {
   const by = observed.proof ? `${observed.proof.operation} request ${observed.proof.request_id} wrote page ${slug} straight to the database` : `page ${slug} changed in the database`;
-  const file = observed.sides === 'database' ? 'its file did not change in Git' : observed.sides === 'both' ? 'its file changed too'
-    : 'there is no import record to tell which side changed';
+  const file = observed.sides === 'database' ? 'its file did not change in Git' : 'its file changed too';
+  // GBRA-133: with no import record and no database write on record, nothing shows the database side changed.
+  // #7199: the hold also names what the page was compared with: the file at the last synced commit, or that commit had no file.
+  const held = observed.sides === 'unknown' && !observed.proof
+    ? `page ${slug} differs from its file and has no import record to tell whether the file or the database changed; the page also ${observed.baseline ? 'differs from the file at the last synced commit' : 'has no file at the last synced commit to compare with'}`
+    : `${by} since the file was last imported and ${observed.sides === 'unknown' ? 'there is no import record to tell whether the file changed too' : file}`;
   return base(entry, slug, pageId, 'file_drift',
-    `${entry.path}: ${by} since the file was last imported and ${file}, so sync held the import instead of overwriting the database version; the rest of the source synced.`,
-    intent.content ?? null, intent.blobOid, { sides: observed.sides, ...(observed.sides !== 'database' ? { side: observed.sides } : {}), ...(observed.revision ? { page_revision: observed.revision } : {}),
+    `${entry.path}: ${held}, so sync held the import instead of overwriting the database version; the rest of the source synced.`,
+    intent.content ?? null, intent.blobOid, { sides: observed.sides, drift_version: FILE_DRIFT_VERSION, ...(entry.driftHistoryUnread ? { history_unread: true as const } : {}), ...(observed.sides !== 'database' ? { side: observed.sides } : {}), ...(observed.revision ? { page_revision: observed.revision } : {}),
       ...(observed.proof ? { competing_request_id: observed.proof.request_id, competing_operation: observed.proof.operation } : {}),
       ...(observed.sharedOrigin ? { shared_origin: true as const } : {}) });
 }
@@ -221,6 +225,14 @@ export function fileChangedAfterAdmission(done: Pick<WriteRequest, 'state' | 'er
   return done.state !== 'committed' && done.error_code === 'source_changed'
     && (['The imported file changed after sync admission.', 'The canonical file changed after preparation.', 'The canonical file changed during preparation.'].includes(done.error_message ?? '')
       || (done.error_message ?? '').startsWith(KEEP_DISK_ABANDONED_PREFIX));
+}
+
+/** The message of a held deletion refused because HEAD moved past the commit its move check read (sync-prepare.ts). */
+export const HELD_DELETION_HEAD_MOVED = 'A commit landed after this held deletion was checked for a move.';
+
+/** A held deletion refused because a commit landed after its move check: the level moved, so a pass passes it over and checks it again. */
+export function heldDeletionHeadMoved(done: Pick<WriteRequest, 'state' | 'error_code' | 'error_message'>): boolean {
+  return done.state !== 'committed' && done.error_code === 'source_changed' && done.error_message === HELD_DELETION_HEAD_MOVED;
 }
 
 /** A `revision_conflict` receipt whose page really moved (its live revision differs from the frozen one); run-level conflicts stay blocking. */

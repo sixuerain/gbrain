@@ -95,6 +95,11 @@ export interface BudgetActualUsage {
   countsAsCall?: boolean;
   /** Token counts are a heuristic (char estimate or pessimistic failure fallback), not provider-reported. */
   estimated?: boolean;
+  /**
+   * PR 4 (Wave B incremental derivation, transcripts): for a failed call, the tokens the provider may have billed
+   * across its attempts (failedCallUsage): zero only when it definitively refused every attempt before generating.
+   */
+  billed?: { inputTokens: number; outputTokens: number };
 }
 
 export interface BudgetSnapshot {
@@ -126,6 +131,12 @@ export interface BudgetTrackerOpts {
    * Models with neither a table row nor an override stay fail-closed.
    */
   pricingOverrides?: PricingOverrides;
+  /**
+   * PR 4 (Wave B incremental derivation, transcripts): the provider SDK's own retries for each call made under this
+   * tracker (chat's maxRetries); unset keeps the SDK default. A metered page step sets 0, so every attempt is a call
+   * it reserved for and sees.
+   */
+  providerRetries?: number;
   /**
    * A4: where `maxCostUsd` came from. `user` (an explicit flag or configured
    * cap; the default whenever `maxCostUsd` is set) hard-fails an unpriced
@@ -278,6 +289,11 @@ export class BudgetTracker {
   constructor(private readonly opts: BudgetTrackerOpts) {
     this.startedAt = Date.now();
     this.auditPath = opts.auditPath ?? defaultAuditPath();
+  }
+
+  /** The SDK retries each call under this tracker may make (BudgetTrackerOpts.providerRetries). */
+  get providerRetries(): number | undefined {
+    return this.opts.providerRetries;
   }
 
   /** Public read access. */
@@ -607,6 +623,34 @@ export class BudgetTracker {
         { reason: 'runtime', spent: elapsed, cap: this.opts.maxRuntimeMs, modelId },
       );
     }
+  }
+
+  /**
+   * Hold a known USD amount against the cap, such as a queued batch request's
+   * worst case, which this tracker never settles: the hold stays outstanding
+   * until the tracker is discarded, because the answer is paid for and settled
+   * outside this run. Throws BudgetExhausted (reason 'cost') when the hold
+   * would pass the cap; uncapped trackers hold nothing.
+   */
+  holdUsd(usd: number, modelId: string, label: string): BudgetReservation | undefined {
+    this.assertRuntime(modelId);
+    if (this.opts.maxCostUsd === undefined) return undefined;
+    const after = this.cumulativeUsd + this.outstandingUsd + usd;
+    if (after > this.opts.maxCostUsd) {
+      throw this.costExhausted(
+        `${this.opts.label}: projected cost $${after.toFixed(4)} exceeds --max-cost $${this.opts.maxCostUsd.toFixed(2)} ` +
+          `(cumulative $${this.cumulativeUsd.toFixed(4)} + outstanding $${this.outstandingUsd.toFixed(4)} + this hold $${usd.toFixed(4)})`,
+        this.opts.maxCostUsd, modelId,
+      );
+    }
+    const reservation = `r${++this.nextReservation}` as BudgetReservation;
+    this.outstanding.set(reservation, usd);
+    this.outstandingUsd += usd;
+    appendAuditLine(this.auditPath, {
+      schema_version: 1, ts: new Date().toISOString(), event: 'hold', label: this.opts.label, kind: 'chat', model: modelId,
+      sub_label: label, reservation, projected_cost_usd: usd, cumulative_cost_usd: this.cumulativeUsd, max_cost_usd: this.opts.maxCostUsd,
+    });
+    return reservation;
   }
 
   /** The cost-cap BudgetExhausted; a derived cap's exhaustion is logged to E11 (A4). */

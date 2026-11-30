@@ -231,6 +231,8 @@ export interface ContextPackRequest {
    * the OpenClaw assemble lane. An older serve ignores it and assembles.
    */
   coreOnly?: boolean;
+  /** Three-features PR 1 (coreOnly companion): the lane still owes this session the at_risk block; an older serve ignores it. */
+  atRisk?: boolean;
   /**
    * #5575 ENG-11 (additive, coreOnly companion): the trust cache identity of
    * the client's memoized core block. When the serve's current identity
@@ -238,6 +240,20 @@ export interface ContextPackRequest {
    * serve ignores it and returns the full block without an identity.
    */
   coreIdentity?: string;
+  /**
+   * Onboarding PR 2 (additive): the named SessionStart sections this client composes and acknowledges itself
+   * (session-start-sections.ts). With it the serve returns them in `block.sections` instead of folding nightly
+   * learning into the text, and may add the first-session section. An older serve ignores it; a client without it
+   * (an older hook) never gets the first-session section, because it could not acknowledge one.
+   */
+  sections?: string[];
+  /** Onboarding PR 2 (additive): the harness whose hook asks (claude-code, codex), for the import the section names. */
+  harness?: string;
+  /**
+   * Onboarding PR 2 (additive, bankOnly companion): the emission receipt for a section the hook's final payload
+   * still held after trimming and wrote. An older serve ignores it.
+   */
+  sectionAck?: { section: string; receipt: string };
 }
 
 export type IpcRequest =
@@ -365,7 +381,8 @@ function hash12(value: string): string {
 
 /** Minimal config slice the engine-uniform path resolvers key on (loadConfig's shape). */
 export interface IpcPathConfig {
-  engine?: 'postgres' | 'pglite';
+  /** `rust` keys like PGLite: one store directory, sockets inside it (rust-engine/owner-ipc/). */
+  engine?: 'postgres' | 'pglite' | 'rust';
   database_path?: string;
   database_url?: string;
 }
@@ -391,12 +408,19 @@ export interface IpcPathConfig {
  * defers instead of unlinking it, #4896). The persistence socket ignores
  * `sourceId`: it routes to the single resident owner, so it stays
  * brain-keyed. Bound-source rejection [CX2-10] still applies per request.
+ *
+ * #7612: `read` is the socket a lean serve (a read-only stdio serve on
+ * Postgres, which registers no delegated sync, nudge or sweep kind) binds
+ * instead of the two above, keyed like the source socket. It answers only
+ * resolve, turn_context and context_pack, so it never takes the
+ * delegation-capable sockets from a read-write serve. PGLite has none (a
+ * PGLite serve is never lean).
  */
-export function resolveSocketPathForConfig(cfg: IpcPathConfig | null | undefined, kind: 'resolve' | 'persistence' = 'resolve', sourceId?: string): string | null {
+export function resolveSocketPathForConfig(cfg: IpcPathConfig | null | undefined, kind: 'resolve' | 'persistence' | 'read' = 'resolve', sourceId?: string): string | null {
   if (!cfg) return null;
-  if (cfg.engine === 'pglite' && cfg.database_path) return localIpcSocketPath(join(cfg.database_path, `.gbrain-${kind}.sock`));
+  if ((cfg.engine === 'pglite' || cfg.engine === 'rust') && cfg.database_path) return kind === 'read' ? null : localIpcSocketPath(join(cfg.database_path, `.gbrain-${kind}.sock`));
   if (cfg.engine === 'postgres' && cfg.database_url) {
-    const sourceKey = kind === 'resolve' && sourceId ? `-${hash12(sourceId)}` : '';
+    const sourceKey = kind !== 'persistence' && sourceId ? `-${hash12(sourceId)}` : '';
     return localIpcSocketPath(join(ipcRunDir(), `${kind}-${hash12(cfg.database_url)}${sourceKey}.sock`));
   }
   return null;
@@ -404,15 +428,20 @@ export function resolveSocketPathForConfig(cfg: IpcPathConfig | null | undefined
 
 /**
  * The resolve socket a hook calls (#5042): its own source's socket
- * (`GBRAIN_SOURCE`, else `default`) when a serve listens there, else the
- * legacy URL-only socket (an older serve, or a serve bound to a source the
- * hook does not name). PGLite has a single path (one serve per data dir).
+ * (`GBRAIN_SOURCE`, else `default`) when a serve listens there, then a lean
+ * serve's read socket for that source (#7612), else the legacy URL-only
+ * socket (an older serve, or a serve bound to a source the hook does not
+ * name). A delegation client (`delegation: true`) skips the read socket: a
+ * lean serve registers no delegated kind. PGLite has a single path (one
+ * serve per data dir).
  */
-export async function hookResolveSocketForConfig(cfg: IpcPathConfig | null | undefined, sourceId: string | undefined): Promise<string | null> {
+export async function hookResolveSocketForConfig(cfg: IpcPathConfig | null | undefined, sourceId: string | undefined, opts: { delegation?: boolean } = {}): Promise<string | null> {
   const legacy = resolveSocketPathForConfig(cfg);
   const keyed = resolveSocketPathForConfig(cfg, 'resolve', sourceId || 'default');
   if (!legacy || !keyed || keyed === legacy) return legacy;
-  return (await socketHasLiveListener(keyed)) ? keyed : legacy;
+  if (await socketHasLiveListener(keyed)) return keyed;
+  const read = opts.delegation ? null : resolveSocketPathForConfig(cfg, 'read', sourceId || 'default');
+  return read && (await socketHasLiveListener(read)) ? read : legacy;
 }
 
 /**
@@ -519,8 +548,9 @@ function secretMatches(candidate: unknown, expected: string): boolean {
 export async function resolveViaIpc(
   socketPath: string,
   req: ResolveRequest,
+  opts: { timeoutMs?: number } = {},
 ): Promise<PointerBlock | null | typeof IPC_UNAVAILABLE> {
-  const resp = await roundTrip(socketPath, JSON.stringify(req), CLIENT_TIMEOUT_MS);
+  const resp = await roundTrip(socketPath, JSON.stringify(req), opts.timeoutMs ?? CLIENT_TIMEOUT_MS);
   if (resp === IPC_UNAVAILABLE) return IPC_UNAVAILABLE;
   if (resp && (resp as ResolveResponse).ok) return (resp as ResolveResponse).block ?? null;
   return IPC_UNAVAILABLE;

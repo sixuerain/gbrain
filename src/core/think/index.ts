@@ -23,23 +23,30 @@ import type { BrainEngine, SynthesisEvidenceInput } from '../engine.ts';
 import type { SearchResult } from '../types.ts';
 import { runGather, renderPagesBlockDetailed, pagesBlockExcerptLen, takesHitToTakeForPrompt, selectRelevantExcerpt } from './gather.ts';
 import { readThinkPagesBudget } from './pages-budget.ts';
-import { stampPageTrust, stampRowTrust } from '../eligibility/stamp.ts';
+import { dropHeldFenceRows, stampPageTrust, stampRowTrust } from '../eligibility/stamp.ts';
+import { fenceTranscriptText, neutralizeToolCalls, quoteLabel } from '../search/transcript-quote.ts';
 import { renderTakesBlock } from './sanitize.ts';
 import { buildThinkSystemPrompt, buildThinkUserMessage } from './prompt.ts';
 import { resolveCitations, type ParsedCitation } from './cite-render.ts';
 import { resolveOwnerHolder } from '../owner-holder.ts';
 import { resolveModel } from '../model-config.ts';
 import { chat as gatewayChat, probeChatModel, isThinkingModel, type ChatResult } from '../ai/gateway.ts';
+import { withDefaultChatPhase } from '../ai/chat-usage.ts';
 import { AIConfigError } from '../ai/errors.ts';
 import { normalizeModelId } from '../model-id.ts';
 import { hasAnthropicKey } from '../ai/anthropic-key.ts';
-import { resolveThinkWindow } from './temporal-window.ts';
+import { resolveThinkWindow, trajectoryPointsInWindow } from './temporal-window.ts';
 import { resolveThinkTemporalContext } from './temporal-context.ts';
-import { resolveExcludePrivatePages } from '../search/private-visibility.ts';
+import { ownerWidened, resolveExcludePrivatePages, worldOnlyFacts } from '../search/private-visibility.ts';
 import { deliverEvidence, effectivePlan, resolveEvidencePlan, EVIDENCE_BLOCK_CHAR_CAP, THINK_RETURN_UNIT_CONFIG_KEY, type DeliveryMeta } from '../search/evidence-delivery.ts';
+import { evidenceTitlesEnabled } from '../search/evidence-date.ts';
 import { startThinkDecide, thinkAbstainResult, type ThinkAbstention } from './decide.ts';
 import { classifyIntent } from './intent.ts';
-import { deriveTrust, derivedMaintenanceTransaction, type TaintRef } from '../trust/taint.ts';
+import { declareDerivation, deriveTrust, type TaintRef } from '../trust/taint.ts';
+import { withGuestAnswer, type GuestStamp } from '../guests/marker.ts';
+import { publishSinglePage, THINK_SYNTHESIS_KIND } from '../generations/adapters/single-page.ts';
+import { maintenancePreflight, publishMaintenancePage } from '../persistence/prepared-maintenance.ts';
+import { serializeMarkdown } from '../markdown.ts';
 
 /** Anthropic Messages client interface — same shape used by subagent.ts so test stubs can be shared. */
 export interface ThinkLLMClient {
@@ -226,10 +233,17 @@ export interface ThinkResult {
    * `think.excerpt_ceiling_chars`) and soft; see think/pages-budget.ts.
    */
   evidence_truncated?: boolean;
+  /** GBRA-504: the outside-guest notes that reached the prompt; `answer` then ends with the fixed guest line gbrain appends. */
+  guest_evidence?: Array<{ source_id: string; slug: string; guest: GuestStamp }>;
   /** Gathered pages with the revision retrieved, for retrieval-feedback recording; the op layer strips it. */
   feedback_evidence?: Array<{ source_id: string; slug: string; content_hash: string | null }>;
   /** #5575 I2: every page, take and trajectory fact placed in the synthesis prompt; `persistSynthesis` taints from them. The op layer strips it. */
   taint_refs?: TaintRef[];
+  /**
+   * GBRA-498: what reaches the prompt beyond taint_refs, for room marks only: the anchor and the graph pages the prompt
+   * names, and a calibration profile (no page or fact id, so the answer is unknown). Never feeds trust derivation.
+   */
+  room_extra?: Array<{ table: 'pages'; sourceId: string; slug: string } | { table: 'calibration'; id: number }>;
   /** Only set when --save was true and the caller persisted a synthesis page. */
   savedSlug?: string;
   /**
@@ -243,6 +257,8 @@ export interface ThinkResult {
   unverified_quotes?: Array<{ text: string; reason: string }>;
   /** What `persistSynthesis` saves: the raw answer with every claim unit carrying an unverified quote removed, and those units. */
   persist?: { answer: string; unverified_claims: Array<{ text: string; reason: string; detail: string }> };
+  /** The synthesis page as the run found it before gathering (GBRA-161 PR 5): `persistSynthesis` binds its write to this revision. */
+  persist_base?: { sourceId: string; slug: string; revision: string | null };
   /** Diagnostics for `--explain` callers (CLI surface for v0.29). */
   diagnostics: {
     pagesFromHybrid: number;
@@ -279,11 +295,14 @@ const THINKING_DEFAULT_MAX_OUTPUT_TOKENS = 16000;
 // OpenAI reasoning models spend output budget on internal reasoning tokens
 // the same way — reasoning tokens are billed as output and count against
 // `max_tokens` — so they get the same headroom. Deliberately scoped to the
-// gpt-5 family and the numbered o-series only; anything else (gpt-4o, the
-// non-reasoning `*-chat` snapshots like gpt-5-chat-latest, other providers'
-// reasoning models routed through their own recipes) keeps the conservative
-// 4000 default.
-const OPENAI_REASONING_MODEL_RE = /^openai[:/](?:gpt-5|o[0-9]+)(?:[.-]|$)/i;
+// gpt-5-and-later families and the numbered o-series only; anything else
+// (gpt-4o, the non-reasoning `*-chat` snapshots like gpt-5-chat-latest, other
+// providers' reasoning models routed through their own recipes) keeps the
+// conservative 4000 default. #7421: matched behind any provider-prefix chain
+// (`openai:`, `litellm:`, `openrouter:openai/`), like the Claude regexes,
+// because the proxy route does not change how the model bills reasoning; an
+// opaque proxy alias (`litellm:my-reasoner`) still cannot be recognized.
+const OPENAI_REASONING_MODEL_RE = /[:/](?:gpt-[5-9]|o[0-9]+)(?:[.-]|$)/i;
 const OPENAI_CHAT_SNAPSHOT_RE = /-chat(?:-|$)/i; // gpt-5-chat-latest, gpt-5.2-chat-latest
 // #4375: the default deep tier (anthropic:claude-opus-4-7) routinely needs
 // more than 4000 tokens for the synthesis JSON envelope; at 4000 the envelope
@@ -449,10 +468,13 @@ export interface ExtractiveFallback {
  * title + the excerpt window with the strongest query-term coverage, cited
  * `[slug]`. NEVER fabricates: every line quotes ONE gathered page and an
  * empty gather returns null (ENG-19 — no pages, no answer, ever).
+ * GST-687: with `untrusted` (a remote caller), a chat page's excerpt is chosen with its tool-call blocks summarized, and it
+ * and a page below the owner's tier are fenced as quoted source material, as think's prompt does (#8042); local is unchanged.
  */
 export function composeExtractiveFallback(
   pages: SearchResult[],
   question: string,
+  untrusted = false,
 ): ExtractiveFallback | null {
   if (pages.length === 0) return null;
   const top = pages.slice(0, EXTRACTIVE_TOP_PAGES);
@@ -464,12 +486,15 @@ export function composeExtractiveFallback(
     const slug = String(page.slug ?? '');
     const title = String(page.title ?? '') || slug;
     const slugIdentity = slug.split('/').pop()?.replace(/[-_]/g, ' ') ?? '';
-    const content = String(page.chunk_text ?? page.compiled_truth ?? page.snippet ?? '');
+    const raw = String(page.chunk_text ?? page.compiled_truth ?? page.snippet ?? '');
+    const quote = untrusted ? quoteLabel({ ...p, chunk_text: raw }, true) : null;
+    const content = quote !== null && quoteLabel({ ...p, chunk_text: raw }) !== null ? neutralizeToolCalls(raw) : raw;
     const excerpt = selectRelevantExcerpt(
       content, question, EXTRACTIVE_EXCERPT_LEN, `${title} ${slugIdentity}`,
     ).trim();
     citations.push({ page_slug: slug, row_num: null, citation_index: idx + 1, source_id: p.source_id ?? 'default' });
-    return excerpt ? `- ${title} [${slug}]: ${excerpt}` : `- ${title} [${slug}]`;
+    if (!excerpt) return `- ${title} [${slug}]`;
+    return quote === null ? `- ${title} [${slug}]: ${excerpt}` : `- ${title} [${slug}]:\n${fenceTranscriptText(excerpt, quote)}`;
   });
   return {
     answer:
@@ -548,17 +573,18 @@ function stampCitationSources(citations: ParsedCitation[], pages: SearchResult[]
 }
 
 async function renderThinkPages(engine: BrainEngine, opts: RunThinkOpts, pages: SearchResult[], timeZone: string, warnings: string[]): Promise<{ pagesBlock: string; evidenceTruncated: boolean; evidenceDelivery?: DeliveryMeta }> {
-  const [plan, budget] = await Promise.all([
+  const [plan, budget, titles] = await Promise.all([
     resolveEvidencePlan(engine, {
       remote: opts.remote, returnUnit: undefined, returnWindow: undefined, budget: undefined,
       snippetChars: undefined, snippetCap: 0, configKey: THINK_RETURN_UNIT_CONFIG_KEY, op: 'think',
     }),
     readThinkPagesBudget(engine, warnings), // #5461
+    evidenceTitlesEnabled(engine), // GBRA-205
   ]);
   const excerptLen = pagesBlockExcerptLen(pages.length, undefined, budget);
   const applied = effectivePlan(plan, pages);
   if (!applied) {
-    const rendered = renderPagesBlockDetailed(pages, excerptLen, opts.question, { timeZone });
+    const rendered = renderPagesBlockDetailed(pages, excerptLen, opts.question, { timeZone, titles });
     return { pagesBlock: rendered.text, evidenceTruncated: rendered.truncated };
   }
   const delivered = await deliverEvidence(engine, pages, applied, {
@@ -566,10 +592,12 @@ async function renderThinkPages(engine: BrainEngine, opts: RunThinkOpts, pages: 
     excludePrivate: opts.excludePrivate ?? await resolveExcludePrivatePages(engine, opts.remote),
     requireSafeChunks: opts.remote !== false,
   });
+  // GST-2900: delivery re-reads page text from the database, so the held fence rows are dropped again (GST-2891).
+  const results = worldOnlyFacts(opts.remote) ? await dropHeldFenceRows(engine, delivered.results) : delivered.results;
   const rendered = applied.unit === 'auto'
-    ? renderPagesBlockDetailed(delivered.results, excerptLen, opts.question,
-      { verbatim: r => r.delivered?.reason !== 'not_conversation' && r.delivered?.reason !== 'conversation_over_budget', verbatimLen: EVIDENCE_BLOCK_CHAR_CAP, timeZone })
-    : renderPagesBlockDetailed(delivered.results, EVIDENCE_BLOCK_CHAR_CAP, opts.question, { verbatim: true, timeZone });
+    ? renderPagesBlockDetailed(results, excerptLen, opts.question,
+      { verbatim: r => r.delivered?.reason !== 'not_conversation' && r.delivered?.reason !== 'conversation_over_budget', verbatimLen: EVIDENCE_BLOCK_CHAR_CAP, timeZone, titles })
+    : renderPagesBlockDetailed(results, EVIDENCE_BLOCK_CHAR_CAP, opts.question, { verbatim: true, timeZone, titles });
   return { pagesBlock: rendered.text, evidenceTruncated: rendered.truncated, evidenceDelivery: delivered.delivery };
 }
 
@@ -634,6 +662,10 @@ export async function runThink(
     }
   }
 
+  const persistSlug = synthesisSlug(opts.question, new Date().toISOString().slice(0, 10));
+  const persistBase = { sourceId: opts.sourceId ?? 'default', slug: persistSlug,
+    revision: (await engine.readPageSnapshot(persistSlug, { sourceId: opts.sourceId ?? 'default', includeDeleted: true }))?.revision ?? null };
+
   // Optional question embedding — caller decides whether to pay the embedder; an opted-out brain never does.
   const questionEmbedding = await embedThinkQuestion(engine, opts, warnings);
 
@@ -644,7 +676,7 @@ export async function runThink(
     anchor: opts.anchor,
     questionEmbedding,
     ...(window ? { window } : {}),
-    takesHoldersAllowList: opts.remote === false ? opts.takesHoldersAllowList : opts.takesHoldersAllowList ?? ['world'],
+    takesHoldersAllowList: opts.remote === false ? opts.takesHoldersAllowList : opts.takesHoldersAllowList ?? (ownerWidened() ? undefined : ['world']),
     excludePrivate: opts.excludePrivate ?? await resolveExcludePrivatePages(engine, opts.remote),
     remote: opts.remote,
     ...(opts.sourceId !== undefined ? { sourceId: opts.sourceId } : {}),
@@ -656,8 +688,8 @@ export async function runThink(
   // legitimately-empty one for MCP/remote callers.
   for (const w of gather.warnings) warnings.push(w);
   if (gather.diagnostics.window?.dropped) warnings.push(`WINDOW_EXCLUDED_${gather.diagnostics.window.dropped}_PAGES`);
-  // #5575 A6: every page and take reaches the prompt with its trust tier.
-  await stampPageTrust(engine, gather.pages);
+  // #5575 A6: every page and take reaches the prompt with its trust tier; GST-2900 drops held fence rows for world-only callers.
+  gather.pages = await stampPageTrust(engine, gather.pages, undefined, undefined, worldOnlyFacts(opts.remote));
   gather.takes = await stampRowTrust(engine, 'takes', gather.takes, t => ('take_id' in t ? t.take_id : (t as { id: number }).id));
 
   // Render evidence blocks for the prompt. #4510: the per-page excerpt is
@@ -720,7 +752,7 @@ export async function runThink(
       const trajIntent = thinkDecide ? await thinkDecide.trajectoryIntent(classifyIntent(opts.question)) : classifyIntent(opts.question);
       if (trajIntent === 'temporal' || trajIntent === 'knowledge_update') {
         const { extractCandidateEntities } = await import('./entity-extract.ts');
-        const retrievedSlugs = gather.pages.map(p => p.slug);
+        const retrievedSlugs = [...gather.pages.map(p => p.slug), ...gather.outsideWindowSlugs];
         const candidates = extractCandidateEntities(opts.question, retrievedSlugs);
         if (candidates.length > 0) {
           const { resolveEntitySlugWithSource } = await import('../entities/resolve.ts');
@@ -751,7 +783,7 @@ export async function runThink(
                     entitySlug: resolved.slug,
                     ...(opts.sourceId !== undefined ? { sourceId: opts.sourceId } : {}),
                     ...(opts.allowedSources !== undefined ? { sourceIds: opts.allowedSources } : {}),
-                    ...(opts.remote !== undefined ? { remote: opts.remote } : {}),
+                    ...(opts.remote !== undefined ? { remote: worldOnlyFacts(opts.remote) } : {}),
                     excludePrivate,
                     kind: 'all',
                     limit: 100,
@@ -762,13 +794,9 @@ export async function runThink(
                   if (err instanceof OperationTimeoutError) return [];
                   throw err;
                 });
-                const boundedPoints = window ? points.filter(point => {
-                  const ms = point.valid_from.getTime();
-                  const outside = (window.startMs !== null && ms < window.startMs)
-                    || (window.endMs !== null && ms > window.endMs);
-                  if (outside) trajectoryExcludedCount++;
-                  return !outside;
-                }) : points;
+                const windowed = window ? trajectoryPointsInWindow(points, window) : { kept: points, excluded: 0 };
+                trajectoryExcludedCount += windowed.excluded;
+                const boundedPoints = windowed.kept;
                 if (boundedPoints.length === 0) return null;
                 trajectoryFactIds.push(...boundedPoints.map(point => point.fact_id));
                 const fmt = formatTrajectoryBlock(boundedPoints, resolved.slug, {
@@ -868,13 +896,13 @@ export async function runThink(
       // [WP2/E2] non-empty gather still has value — attach the extractive
       // digest so callers (the synthesize verb) can surface it instead of
       // the stub answer. Null on empty gather (never fabricate).
-      const stubExtractive = composeExtractiveFallback(gather.pages, opts.question);
+      const stubExtractive = composeExtractiveFallback(gather.pages, opts.question, opts.remote !== false);
       // Degrade gracefully: return the gather without synthesis. Better than throwing.
       return {
         question: opts.question,
-        answer: modelProblem
+        ...withGuestAnswer(gather.pages, { answer: modelProblem
           ? `(model "${modelUsed}" not usable — ${detail}${fix})`
-          : '(no LLM available — set ANTHROPIC_API_KEY or pass `client`)',
+          : '(no LLM available — set ANTHROPIC_API_KEY or pass `client`)' }),
         citations: [],
         gaps: [
           modelProblem
@@ -890,6 +918,9 @@ export async function runThink(
         synthesisOk: false,  // #1698: no LLM ran — never persist this
         synthesis_status: modelProblem ? 'model_unusable' : 'no_llm',
         ...(stubExtractive ? { extractive: stubExtractive } : {}),
+        // GBRA-498: the extractive digest quotes the gathered pages, so a room marks this answer from them too.
+        taint_refs: [...gather.pages.map(pg => ({ table: 'pages' as const, sourceId: pg.source_id ?? 'default', slug: pg.slug })),
+          ...gather.takes.map(t => ({ table: 'takes' as const, id: t.take_id }))],
         usage: null,         // [E2] no LLM ran — no accounting
         ...windowMeta,
         diagnostics: {
@@ -1006,12 +1037,12 @@ export async function runThink(
   // [WP2/E2] compose failed + non-empty gather → attach extractive material
   // (callers decide whether to surface it; null on empty gather — ENG-19).
   const extractive = synthesisStatus !== 'ok'
-    ? composeExtractiveFallback(gather.pages, opts.question)
+    ? composeExtractiveFallback(gather.pages, opts.question, opts.remote !== false)
     : null;
 
   return {
     question: opts.question,
-    answer: response.answer, ...(synthesisStatus === 'ok' ? await groundThinkAnswer(engine, response.answer, [opts.question, pagesBlock, takesBlock, graphBlock ?? '', trajectoryBlock], warnings) : {}),
+    ...withGuestAnswer(gather.pages, { answer: response.answer, ...(synthesisStatus === 'ok' ? await groundThinkAnswer(engine, response.answer, [opts.question, pagesBlock, takesBlock, graphBlock ?? '', trajectoryBlock], warnings) : {}) }),
     citations: resolved.citations,
     gaps: response.gaps,
     pagesGathered: gather.pages.length,
@@ -1029,6 +1060,9 @@ export async function runThink(
     feedback_evidence: gather.pages.map(pg => ({ source_id: pg.source_id ?? 'default', slug: pg.slug, content_hash: pg.content_hash ?? null })),
     taint_refs: [...gather.pages.map(pg => ({ table: 'pages' as const, sourceId: pg.source_id ?? 'default', slug: pg.slug })),
       ...gather.takes.map(t => ({ table: 'takes' as const, id: t.take_id })), ...trajectoryFactIds.map(id => ({ table: 'facts' as const, id }))],
+    room_extra: [...(graphBlock ? (gather.graphRefs ?? gather.graphSlugs.map(slug => ({ slug, sourceId: opts.sourceId ?? 'default' })))
+      .filter(r => gather.graphSlugs.slice(0, 30).includes(r.slug)).map(r => ({ table: 'pages' as const, sourceId: r.sourceId, slug: r.slug })) : []),
+      ...(calibrationBlockOpts ? [{ table: 'calibration' as const, id: 0 }] : [])],
     ...(extractive ? { extractive } : {}),
     usage, ...(evidenceDelivery ? { evidence_delivery: evidenceDelivery } : {}),
     diagnostics: {
@@ -1039,6 +1073,7 @@ export async function runThink(
     },
     temporal: { reference_date: temporal.referenceDate, time_zone: temporal.timeZone },
     ...windowMeta,
+    persist_base: persistBase,
   };
 }
 
@@ -1099,9 +1134,20 @@ export function stripGapsSection(answer: string): string {
   return kept.replace(/\s+$/, '');
 }
 
+/** The synthesis page of a question on a day: `synthesis/<slugified-question>-<date>`. */
+function synthesisSlug(question: string, today: string): string {
+  const slugSafe = question.toLowerCase().replace(/[^a-z0-9\s]+/g, '').trim().replace(/\s+/g, '-').slice(0, 60) || 'untitled';
+  return `synthesis/${slugSafe}-${today}`;
+}
+
 /**
  * Persist a synthesis page + its evidence. Returns the saved slug.
- * Synthesis pages are written under `synthesis/<slugified-question>-<date>.md`.
+ * Synthesis pages are written under `synthesis/<slugified-question>-<date>.md` as a single-item `think_synthesis`
+ * generation (GBRA-161 PR 5): bound to the revision the run found before gathering (`persist_base`, else read now), so a
+ * page that changed meanwhile is fenced (`generation_fenced`), and the page it replaces is versioned first.
+ * GST-3612: a managed brain publishes the page through the maintenance coordinator (a receipted, revision-bound
+ * `managed_maintenance_page` request at the synthesis's derived tier, database-only like the unmanaged page); a page that
+ * changed meanwhile refuses `revision_conflict`, and a request still publishing throws `write_pending` with its receipt.
  */
 export async function persistSynthesis(
   engine: BrainEngine,
@@ -1117,13 +1163,7 @@ export async function persistSynthesis(
   }
 
   const today = new Date().toISOString().slice(0, 10);
-  const slugSafe = result.question
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]+/g, '')
-    .trim()
-    .replace(/\s+/g, '-')
-    .slice(0, 60) || 'untitled';
-  const slug = `synthesis/${slugSafe}-${today}`;
+  const slug = synthesisSlug(result.question, today);
 
   // Build the markdown body. A claim whose quote is not in the evidence is not saved as prose;
   // it goes to frontmatter unverified_claims (reviewable with get_page, out of search and recall).
@@ -1136,25 +1176,32 @@ export async function persistSynthesis(
   ].filter(Boolean).join('\n');
 
   const derivation = await deriveTrust(engine, result.taint_refs ?? [], { channel: 'derive:think' });
-  const page = await derivedMaintenanceTransaction(engine, derivation, async tx => {
-    const written = await tx.putPage(slug, {
-    title: result.question.slice(0, 200),
+  const sourceId = scope.sourceId ?? 'default';
+  const base = result.persist_base;
+  const expectedRevision = base && base.slug === slug && base.sourceId === sourceId ? base.revision
+    : (await engine.readPageSnapshot(slug, { sourceId, includeDeleted: true }))?.revision ?? null;
+  const title = result.question.slice(0, 200);
+  const frontmatter = {
     type: 'synthesis',
-    compiled_truth: body,
-    frontmatter: {
-      type: 'synthesis',
-      question: result.question,
-      model: result.modelUsed,
-      date: today,
-      pages_gathered: result.pagesGathered,
-      takes_gathered: result.takesGathered,
-      ...(result.persist?.unverified_claims.length ? { unverified_claims: result.persist.unverified_claims.map(c => ({ ...c, sources: ['think evidence'], detected_at: today })) } : {}),
-    },
-  }, scope.sourceId ? { sourceId: scope.sourceId } : undefined);
-    return { result: written, rows: [{ table: 'pages' as const, id: written.id, sourceId: scope.sourceId ?? 'default' }] };
-  });
+    question: result.question,
+    model: result.modelUsed,
+    date: today,
+    pages_gathered: result.pagesGathered,
+    takes_gathered: result.takesGathered,
+    ...(result.persist?.unverified_claims.length ? { unverified_claims: result.persist.unverified_claims.map(c => ({ ...c, sources: ['think evidence'], detected_at: today })) } : {}),
+  };
+  const maintenance = await maintenancePreflight(engine, sourceId);
+  let pageId: number | null;
+  if (maintenance) {
+    await publishMaintenancePage(engine, maintenance, slug, serializeMarkdown(frontmatter, body, '', { type: 'synthesis', title, tags: [] }),
+      { expectedRevision, file: false, derivation: declareDerivation(derivation.trust, derivation.inputs) });
+    pageId = (await engine.readPageSnapshot(slug, { sourceId }))?.page.id ?? null;
+  } else {
+    pageId = (await publishSinglePage(engine, { kind: THINK_SYNTHESIS_KIND, sourceId, slug, expectedRevision, derivation,
+      page: { title, type: 'synthesis', compiled_truth: body, frontmatter } })).pageId;
+  }
 
-  const persisted = await persistCitations(engine, page.id, result.citations, scope);
+  const persisted = await persistCitations(engine, pageId!, result.citations, scope);
   return { slug, evidenceInserted: persisted.inserted, warnings: persisted.warnings };
 }
 
@@ -1285,14 +1332,15 @@ async function tryBuildGatewayClient(
 
       let result: ChatResult;
       try {
-        result = await gatewayChat({
+        // #7176: chat_usage_log rows for think say so, unless a job or cycle phase already does.
+        result = await withDefaultChatPhase('think', () => gatewayChat({
           model: modelStr,
           system,
           messages,
           maxTokens: params.max_tokens,
           // An explicit --model is a hard requirement (#1698), never a hop.
           ...(opts.explicitModel || opts.allowFallback === false ? { allowFallback: false } : {}),
-        });
+        }));
       } catch (e) {
         // AIConfigError at chat time = e.g. key revoked mid-run. For an EXPLICIT
         // model the user typed, this is a hard error (rethrow) — the early gate

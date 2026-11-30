@@ -87,12 +87,20 @@ export function timelineRowsRemovedAdvisory(row: WriteRequest, removed: Timeline
       { mcp: { tool: 'get_versions', arguments: { slug: row.slug, limit: 5, include_body: false } } }) };
 }
 
+/** GST-3064: the private fact rows the owner's own remote write left out or reworded, kept as stored. Counts only. */
+export function privateRowsKeptAdvisory(row: WriteRequest, kept: { count: number; renumbered: number }): Record<string, unknown> {
+  return { ...kept,
+    message: `This write left out or reworded ${kept.count} private fact row(s) of ${row.slug}; a remote put_page keeps private rows as stored${kept.renumbered ? `, and stored ${kept.renumbered} reworded row(s) beside them as new rows` : ''}. A row written with the same number and claim takes your other cells. To withdraw a claim, or replace it with a different statement, forget_fact its id and then add the new row; forgetting withdraws every row of that entity with the same claim. Where forget_fact refuses (a private page, a more trusted row), use the local CLI.`,
+    fix: readFix(`Looks up the facts filed under ${row.slug} with their ids, read-only; a row filed under another entity needs that entity's lookup.`,
+      { mcp: { tool: 'recall', arguments: { entity: row.slug, source_id: row.source_id } } }) };
+}
+
 export function remoteLinkHint(row: WriteRequest): Record<string, unknown> {
   return row.authority.remote && !row.authority.autoLinkTrusted ? { auto_links: { skipped: 'remote',
     hint: 'Body wikilinks are saved as text but NOT reconciled into the graph inline. With mention_links: queued, a post-commit `links` effect (listed by get_write_request) adds plain mention edges to existing pages this connection can read; typed and frontmatter edges are not added. A stdio `gbrain serve` sweeps them at startup + on idle; `gbrain serve --http` does not self-sweep — run `gbrain sweep --once` (delegates to a live serve over IPC), use trusted local capture/put_page for inline link extraction, or add_link for edges needed now.' } } : {};
 }
 export function pageNoopAdvisories(row: WriteRequest): Record<string, unknown> {
-  return { ...remoteLinkHint(row), ...(['put_page', 'capture', 'edit_page'].includes(row.operation) ? { facts_backstop: { skipped: 'not_imported' } } : {}) };
+  return { ...remoteLinkHint(row), ...(['put_page', 'capture', 'edit_page', 'append_page'].includes(row.operation) ? { facts_backstop: { skipped: 'not_imported' } } : {}) };
 }
 /** Optional lint reads are outside publication locks; its bounded result is retained in the receipt. */
 export async function preparePageAdvisories(engine: BrainEngine, row: WriteRequest, page: ParsedPage, before: PageSnapshot | null = null) {
@@ -101,7 +109,7 @@ export async function preparePageAdvisories(engine: BrainEngine, row: WriteReque
   const lint = await writerLintForPutPage(engine, row.slug, { sourceId: row.source_id, noLog: true, page: visible });
   const sanitized = lint && 'top_findings' in lint ? { ...lint,
     top_findings: lint.top_findings.map(finding => ({ ...finding, message: LINT_MESSAGES[finding.validator] ?? `${finding.validator} validation finding.` })) } : lint;
-  const facts = ['put_page', 'capture', 'edit_page'].includes(row.operation)
+  const facts = ['put_page', 'capture', 'edit_page', 'append_page'].includes(row.operation)
     ? await prepareFactsBackstop(engine, row, page, before).catch(() => ({ skipped: 'backstop_error' })) : undefined;
   const grammar = await lineGrammarAdvisory(engine, row, visible).catch((e: unknown): Record<string, unknown> => ({ state: 'diagnostics_failed',
     message: `Line-grammar diagnostics failed (${e instanceof Error ? e.message : String(e)}); the page was saved, but nothing is known about its typed lines.`,

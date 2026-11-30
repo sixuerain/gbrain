@@ -27,10 +27,14 @@ import type { SqlExecutor } from './executor.ts';
 import type { LegacyUnscopedRead } from './brands.ts';
 import { sqlFragment, trustedSql } from './fragment.ts';
 import { compileRowNormalizer } from './normalize.ts';
-import { projectionEligibleSql } from '../eligibility/sql.ts';
-import { privateProvenanceFilterFragment } from '../search/private-visibility.ts';
+import { deletedPageProjectionHiddenSql, projectionEligibleSql } from '../eligibility/sql.ts';
+import { FACT_WITHDRAWAL_STAMP_DEFERRED_SETTING } from '../facts/insert-guard-schema.ts';
+import { privateProvenanceFilterUnderPolicy } from '../search/private-visibility.ts';
+import { factVisibilitySql, onOwnedMemoryPageSql } from '../access/member-facts.ts';
 import { storedTrustTier } from '../trust/tier.ts';
 import { ensureWellFormed } from '../text-safe.ts';
+import { valueHash } from '../chronicle/ontology.ts';
+import { PROFILE_METRIC_SQL_PATTERN } from '../profile/facets.ts';
 
 export type EmbeddingCast = '::vector' | '::halfvec';
 
@@ -51,13 +55,18 @@ async function embeddingCast(exec: SqlExecutor, probe: ResolveEmbeddingCast | un
  * silently misses matches outside the newest-N window on high-cardinality
  * entities. Parity with the pglite engine's `_listFacts`.
  */
-/** #5575: the read-eligibility predicate for list reads that pass a policy (eligibility/sql.ts). */
-function eligibilityClause(opts: FactListOpts | undefined) {
-  return opts?.eligibility ? sqlFragment` AND ${trustedSql(projectionEligibleSql('facts', 'facts', opts.eligibility))}` : sqlFragment``;
+/** #5575: the read-eligibility predicate for list reads that pass a policy (eligibility/sql.ts); every read hides a deleted page's facts. */
+function eligibilityClause(opts: Pick<FactListOpts, 'eligibility'> | undefined) {
+  return sqlFragment` AND ${trustedSql(opts?.eligibility ? projectionEligibleSql('facts', 'facts', opts.eligibility) : deletedPageProjectionHiddenSql('facts', 'facts'))}`;
+}
+
+/** GST-359 C2: a visibility list, widened only to the caller's own member-page private facts (access/member-facts.ts). */
+function visibilityClause(visibility: readonly string[] | null) {
+  return visibility ? sqlFragment`AND ${trustedSql(factVisibilitySql('facts', visibility))}` : sqlFragment``;
 }
 
 function privacyClause(opts: { excludePrivate?: boolean } | undefined) {
-  return opts?.excludePrivate ? sqlFragment` AND ${trustedSql(privateProvenanceFilterFragment('facts'))}` : sqlFragment``;
+  return opts?.excludePrivate ? sqlFragment` AND ${trustedSql(privateProvenanceFilterUnderPolicy('facts'))}` : sqlFragment``;
 }
 
 function grepPattern(opts: FactListOpts | undefined): string | null {
@@ -66,12 +75,13 @@ function grepPattern(opts: FactListOpts | undefined): string | null {
 
 /**
  * The pre-LIMIT narrowing both recall cursor reads apply (listFactsSince and,
- * for --since-last-run paging, listFactsKeyset): entity, session, audit rows
- * and --grep. Each part is opt-in, so a caller passing none (delta) gets none.
+ * for --since-last-run paging, listFactsKeyset): entity, the page the fact sits
+ * on (memory_recall's own-member-page arm), session, audit rows and --grep. Each part is opt-in, so a caller passing none (delta) gets none.
  */
 function recallNarrowing(opts: RecallFactReadOpts | undefined) {
   const grep = grepPattern(opts);
   return sqlFragment`${opts?.entitySlug != null ? sqlFragment` AND entity_slug = ${opts.entitySlug}` : sqlFragment``}${
+    opts?.sourceMarkdownSlug != null ? sqlFragment` AND source_markdown_slug = ${opts.sourceMarkdownSlug}` : sqlFragment``}${
     opts?.sessionId ? sqlFragment` AND source_session = ${opts.sessionId}` : sqlFragment``}${
     opts?.excludeAuditRows ? sqlFragment` AND source != ALL(${AUDIT_ROW_SOURCES}::text[])` : sqlFragment``}${
     grep ? sqlFragment` AND fact ILIKE ${grep} ESCAPE '\\'` : sqlFragment``}`;
@@ -83,7 +93,7 @@ export async function insertFact(
     input: NewFact,
     ctx: { source_id: string; supersedeId?: number },
   ): Promise<{ id: number; status: FactInsertStatus }> {
-    const validFrom = input.valid_from ?? new Date();
+    const validFrom = input.valid_from ?? null;
     const validUntil = input.valid_until ?? null;
     const kind = input.kind ?? 'fact';
     const visibility = input.visibility ?? 'private';
@@ -127,7 +137,8 @@ export async function insertFact(
           ) RETURNING id
         `)).rows;
         const id = Number(ins[0].id);
-        (await tx.run(sqlFragment`UPDATE facts SET expired_at = now(), superseded_by = ${id}
+        (await tx.run(sqlFragment`UPDATE facts SET expired_at = now(), superseded_by = ${id},
+                   valid_until = CASE WHEN (valid_from IS NULL OR valid_from < ${validFrom}::timestamptz) AND ${validFrom}::timestamptz < COALESCE(valid_until, now()) THEN ${validFrom}::timestamptz ELSE GREATEST(valid_from, LEAST(COALESCE(valid_until, now()), now())) END
                  WHERE id = ${supersedeId} AND expired_at IS NULL`)).rows;
         return id;
       });
@@ -162,11 +173,16 @@ export async function insertFact(
     return { id, status: 'inserted' };
   }
 
-export async function expireFact(exec: SqlExecutor, id: number, opts?: { supersededBy?: number; at?: Date }): Promise<boolean> {
+/** With `successorFrom` (a supersession) the row's validity ends by supersede-interval.ts's rule; a plain expiry leaves valid_until as stored. */
+export async function expireFact(exec: SqlExecutor, id: number, opts?: { supersededBy?: number; at?: Date; successorFrom?: Date }): Promise<boolean> {
     const at = opts?.at ?? new Date();
     const supersededBy = opts?.supersededBy ?? null;
+    const successor = opts?.successorFrom ?? null;
     const result = await exec.run(sqlFragment`
-      UPDATE facts SET expired_at = ${at}, superseded_by = COALESCE(${supersededBy}, superseded_by)
+      UPDATE facts SET expired_at = ${at}, superseded_by = COALESCE(${supersededBy}, superseded_by),
+        valid_until = CASE WHEN ${successor}::timestamptz IS NULL THEN valid_until
+          WHEN (valid_from IS NULL OR valid_from < ${successor}::timestamptz) AND ${successor}::timestamptz < COALESCE(valid_until, now()) THEN ${successor}::timestamptz
+          ELSE GREATEST(valid_from, LEAST(COALESCE(valid_until, now()), now())) END
       WHERE id = ${id} AND expired_at IS NULL
     `);
     return result.affectedRows > 0;
@@ -184,25 +200,33 @@ const wellFormed = <T extends string | null | undefined>(s: T): T => (typeof s =
  * #6574: inserts fact rows in chunks of FACT_INSERT_CHUNK with one statement
  * each. Returns each input's new id, aligned to `rows`, or null when the v51
  * ON CONFLICT DO NOTHING skipped it; within a chunk the first input for a
- * (slug, row_num) wins, as the per-row loop's order did.
+ * (slug, row_num) wins, as the per-row loop's order did. The inserts run
+ * under FACT_WITHDRAWAL_STAMP_DEFERRED_SETTING, so a withdrawn row is stamped
+ * once per statement by facts_guard_inserted instead of by a per-row trigger
+ * call (#7105); the RETURNING below reads no stamped column.
  */
 async function insertFactRows(tx: SqlExecutor, castSuffix: EmbeddingCast,
   rows: ReadonlyArray<NewFact & { row_num: number; source_markdown_slug: string }>, sourceId: string): Promise<Array<number | null>> {
   const rowIds: Array<number | null> = [];
+  (await tx.run(sqlFragment`SELECT set_config(${FACT_WITHDRAWAL_STAMP_DEFERRED_SETTING}, 'on', true)`)).rows;
   for (let at = 0; at < rows.length; at += FACT_INSERT_CHUNK) {
     const chunk = rows.slice(at, at + FACT_INSERT_CHUNK).map((input, ord) => {
       const embedding = input.embedding ?? null;
       return {
         entity_slug: wellFormed(input.entity_slug ?? null), fact: wellFormed(input.fact), kind: input.kind ?? 'fact',
         visibility: input.visibility ?? 'private', notability: input.notability ?? 'medium', context: wellFormed(input.context ?? null),
-        valid_from: (input.valid_from ?? new Date()).toISOString(), valid_until: input.valid_until?.toISOString() ?? null,
+        valid_from: input.valid_from?.toISOString() ?? null, valid_until: input.valid_until?.toISOString() ?? null,
         expired_at: input.expired_at?.toISOString() ?? null, source: wellFormed(input.source), source_session: wellFormed(input.source_session ?? null),
         confidence: input.confidence ?? 1.0, embedding: embedding ? toPgVectorLiteral(embedding) : null,
         embedded_at: embedding ? new Date().toISOString() : null, embedding_model: embedding ? wellFormed(input.embedding_model ?? null) : null,
         hash_text: embedding && input.embedding_model ? wellFormed(input.fact) : null,
         row_num: input.row_num, source_markdown_slug: wellFormed(input.source_markdown_slug),
         claim_metric: wellFormed(input.claim_metric ?? null), claim_value: input.claim_value ?? null, claim_unit: wellFormed(input.claim_unit ?? null),
-        claim_period: wellFormed(input.claim_period ?? null), event_type: wellFormed(input.event_type ?? null), attributed_to: input.attributed_to ?? null, ord,
+        claim_period: wellFormed(input.claim_period ?? null), event_type: wellFormed(input.event_type ?? null), attributed_to: input.attributed_to ?? null,
+        ...(input.dimension && input.value != null
+          ? { dimension: wellFormed(input.dimension), value: wellFormed(input.value), value_hash: valueHash(input.value), dim_status: 'active' }
+          : { dimension: null, value: null, value_hash: null, dim_status: null }),
+        ord,
       };
     });
     const inserted = (await tx.run<{ id: number; source_markdown_slug: string; row_num: number | null }>(sqlFragment`
@@ -212,21 +236,24 @@ async function insertFactRows(tx: SqlExecutor, castSuffix: EmbeddingCast,
         embedding, embedded_at, embedding_model, embedded_text_hash,
         row_num, source_markdown_slug,
         claim_metric, claim_value, claim_unit, claim_period,
-        event_type, attributed_to
+        event_type, attributed_to,
+        dimension, value, value_hash, dim_status
       )
       SELECT ${sourceId}, r.entity_slug, r.fact, r.kind, r.visibility, r.notability, r.context,
         r.valid_from::timestamptz, r.valid_until::timestamptz, r.expired_at::timestamptz, r.source, r.source_session, r.confidence,
         ${castSuffix === '::halfvec' ? trustedSql('r.embedding::halfvec') : trustedSql('r.embedding::vector')}, r.embedded_at::timestamptz, r.embedding_model, md5(r.hash_text),
         r.row_num, r.source_markdown_slug,
         r.claim_metric, r.claim_value, r.claim_unit, r.claim_period,
-        r.event_type, r.attributed_to
+        r.event_type, r.attributed_to,
+        r.dimension, r.value, r.value_hash, r.dim_status
       FROM jsonb_to_recordset(${JSON.stringify(chunk)}::text::jsonb) AS r(
         entity_slug text, fact text, kind text, visibility text, notability text, context text,
         valid_from text, valid_until text, expired_at text, source text, source_session text, confidence real,
         embedding text, embedded_at text, embedding_model text, hash_text text,
         row_num integer, source_markdown_slug text,
         claim_metric text, claim_value double precision, claim_unit text, claim_period text,
-        event_type text, attributed_to text, ord integer)
+        event_type text, attributed_to text,
+        dimension text, value text, value_hash text, dim_status text, ord integer)
       ORDER BY r.ord
       ON CONFLICT (source_id, source_markdown_slug, row_num)
       WHERE row_num IS NOT NULL
@@ -240,6 +267,7 @@ async function insertFactRows(tx: SqlExecutor, castSuffix: EmbeddingCast,
     }
     for (const input of chunk) rowIds.push(byKey.get(factRowKey(input.source_markdown_slug, input.row_num ?? null))?.shift() ?? null);
   }
+  (await tx.run(sqlFragment`SELECT set_config(${FACT_WITHDRAWAL_STAMP_DEFERRED_SETTING}, '', true)`)).rows;
   return rowIds;
 }
 
@@ -406,17 +434,23 @@ export async function listFactsByEntity(
     // (valid_until <= now()) at read time — exact-time, zero-maintenance.
     // History readers pass activeOnly:false and stay unfiltered. Parity with
     // the pglite engine's _listFacts predicate.
-    const rows = (await exec.run<FactRowSqlShape>(sqlFragment`
-      SELECT * FROM facts
+    // GST-3170: a fact dated in the future ranks as of when it was written, and #10288 one with no event date as of when
+    // it was saved. Each branch keeps an index-ordered scan (idx_facts_entity_active), so the merge sorts at most
+    // 3 x (limit + offset) rows.
+    const where = sqlFragment`
       WHERE source_id = ${source_id}
         AND entity_slug = ${entitySlug}${opts?.sessionId ? sqlFragment` AND source_session = ${opts.sessionId}` : sqlFragment``}
         ${activeOnly ? sqlFragment`AND expired_at IS NULL AND (valid_until IS NULL OR valid_until > now())` : sqlFragment``}
         ${unconsolidatedOnly ? sqlFragment`AND consolidated_at IS NULL` : sqlFragment``}
         ${kinds ? sqlFragment`AND kind = ANY(${kinds}::text[])` : sqlFragment``}
-        ${visibility ? sqlFragment`AND visibility = ANY(${visibility}::text[])` : sqlFragment``}${privacyClause(opts)}
+        ${visibilityClause(visibility)}${privacyClause(opts)}
         ${excludeAuditRows ? sqlFragment`AND source != ALL(${AUDIT_ROW_SOURCES}::text[])` : sqlFragment``}
-        ${grepPat ? sqlFragment`AND fact ILIKE ${grepPat} ESCAPE '\\'` : sqlFragment``}${eligibilityClause(opts)}
-      ORDER BY valid_from DESC, id DESC
+        ${grepPat ? sqlFragment`AND fact ILIKE ${grepPat} ESCAPE '\\'` : sqlFragment``}${eligibilityClause(opts)}`;
+    const rows = (await exec.run<FactRowSqlShape>(sqlFragment`
+      SELECT * FROM ((SELECT * FROM facts ${where} AND valid_from <= now() ORDER BY valid_from DESC, id DESC LIMIT ${limit + offset})
+        UNION ALL (SELECT * FROM facts ${where} AND valid_from > now() ORDER BY created_at DESC, id DESC LIMIT ${limit + offset})
+        UNION ALL (SELECT * FROM facts ${where} AND valid_from IS NULL ORDER BY created_at DESC, id DESC LIMIT ${limit + offset})) f
+      ORDER BY (CASE WHEN valid_from IS NULL OR valid_from > now() THEN created_at ELSE valid_from END) DESC, id DESC
       LIMIT ${limit} OFFSET ${offset}
     `)).rows;
     return rows.map(rowToFact);
@@ -438,11 +472,12 @@ export async function listFactsSince(
     const rows = (await exec.run<FactRowSqlShape>(sqlFragment`
       SELECT *${opts?.fingerprint ? sqlFragment`, gbrain_fact_fingerprint(fact) AS fact_fingerprint` : sqlFragment``} FROM facts
       WHERE source_id = ${source_id}
+        ${eventTime && opts?.includeUndated !== true ? sqlFragment`AND valid_from IS NOT NULL` : sqlFragment``}
         AND ${eventTime ? sqlFragment`COALESCE(valid_from, created_at)` : sqlFragment`created_at`} >= ${since}${recallNarrowing(opts)}
         ${activeOnly ? sqlFragment`AND expired_at IS NULL AND (valid_until IS NULL OR valid_until > now())` : sqlFragment``}
         ${unconsolidatedOnly ? sqlFragment`AND consolidated_at IS NULL` : sqlFragment``}
         ${kinds ? sqlFragment`AND kind = ANY(${kinds}::text[])` : sqlFragment``}
-        ${visibility ? sqlFragment`AND visibility = ANY(${visibility}::text[])` : sqlFragment``}${privacyClause(opts)}${eligibilityClause(opts)}
+        ${visibilityClause(visibility)}${privacyClause(opts)}${eligibilityClause(opts)}
       ORDER BY ${eventTime ? sqlFragment`COALESCE(valid_from, created_at)` : sqlFragment`created_at`} DESC, id DESC
       LIMIT ${limit} OFFSET ${offset}
     `)).rows;
@@ -481,7 +516,7 @@ export async function listFactsKeyset(
     WHERE source_id = ${source_id}
       ${afterCondition}${recallNarrowing(opts)}
       ${activeOnly ? sqlFragment`AND expired_at IS NULL AND (valid_until IS NULL OR valid_until > now())` : sqlFragment``}
-      ${visibility ? sqlFragment`AND visibility = ANY(${visibility}::text[])` : sqlFragment``}${privacyClause(opts)}${eligibilityClause(opts)}
+      ${visibilityClause(visibility)}${privacyClause(opts)}${eligibilityClause(opts)}
     ORDER BY created_at ASC, id ASC
     LIMIT ${limit}
   `)).rows;
@@ -509,7 +544,7 @@ export async function listFactsBySession(
         ${activeOnly ? sqlFragment`AND expired_at IS NULL AND (valid_until IS NULL OR valid_until > now())` : sqlFragment``}
         ${unconsolidatedOnly ? sqlFragment`AND consolidated_at IS NULL` : sqlFragment``}
         ${kinds ? sqlFragment`AND kind = ANY(${kinds}::text[])` : sqlFragment``}
-        ${visibility ? sqlFragment`AND visibility = ANY(${visibility}::text[])` : sqlFragment``}${privacyClause(opts)}
+        ${visibilityClause(visibility)}${privacyClause(opts)}
         ${excludeAuditRows ? sqlFragment`AND source != ALL(${AUDIT_ROW_SOURCES}::text[])` : sqlFragment``}
         ${grepPat ? sqlFragment`AND fact ILIKE ${grepPat} ESCAPE '\\'` : sqlFragment``}${eligibilityClause(opts)}
       ORDER BY created_at DESC, id DESC
@@ -537,7 +572,7 @@ export async function listSupersessions(
       WHERE source_id = ${source_id}
         AND superseded_by IS NOT NULL
         ${since ? sqlFragment`AND COALESCE(expired_at, valid_until) >= ${since}` : sqlFragment``}
-        ${visibility ? sqlFragment`AND visibility = ANY(${visibility}::text[])` : sqlFragment``}${privacyClause(opts)}${opts?.eligibility ? sqlFragment` AND ${trustedSql(projectionEligibleSql('facts', 'facts', opts.eligibility))}` : sqlFragment``}
+        ${visibilityClause(visibility)}${privacyClause(opts)}${eligibilityClause(opts)}
       ORDER BY COALESCE(expired_at, valid_until) DESC, id DESC
       LIMIT ${limit}
     `)).rows;
@@ -568,12 +603,14 @@ export async function findCandidateDuplicates(
     source_id: string,
     entitySlug: string,
     factText: string,
-    opts?: { k?: number; embedding?: Float32Array; embeddingModel?: string | null; arm?: 'keyword'; attributedTo?: FactAttribution | null },
+    opts?: { k?: number; embedding?: Float32Array; embeddingModel?: string | null; arm?: 'keyword'; attributedTo?: FactAttribution | null; excludeMemberPages?: boolean; onlyPage?: string },
   ): Promise<FactRow[]> {
     const k = Math.min(Math.max(opts?.k ?? 5, 1), 20);
     const speaker = opts?.attributedTo
       ? sqlFragment`AND (attributed_to IS NULL OR attributed_to = ${opts.attributedTo})`
       : sqlFragment``;
+    const members = opts?.onlyPage ? sqlFragment` AND source_markdown_slug = ${opts.onlyPage}`
+      : opts?.excludeMemberPages ? sqlFragment` AND NOT ${trustedSql(onOwnedMemoryPageSql('facts'))}` : sqlFragment``;
     // Validity-lapsed rows are not dedup candidates: a re-stated fact after
     // its valid_until lapses re-inserts fresh (WP5 read-time TTL honesty).
     if (opts?.arm === 'keyword') return findKeywordCandidates(exec, source_id, entitySlug, factText, k, opts);
@@ -590,7 +627,7 @@ export async function findCandidateDuplicates(
           AND embedding_model=${opts.embeddingModel} AND embedded_text_hash=md5(fact)
           AND vector_dims(embedding)=${opts.embedding.length}
           AND source != ALL(${AUDIT_ROW_SOURCES}::text[])
-          ${speaker}
+          ${speaker}${members}
         ORDER BY embedding <=> ${trustedSql(vectorLiteralSql(lit, '::vector'))}
         LIMIT ${k}
       `)).rows;
@@ -602,7 +639,7 @@ export async function findCandidateDuplicates(
         AND entity_slug = ${entitySlug}
         AND expired_at IS NULL
         AND (valid_until IS NULL OR valid_until > now())
-        ${speaker}
+        ${speaker}${members}
       ORDER BY created_at DESC, id DESC
       LIMIT ${k}
     `)).rows;
@@ -621,7 +658,7 @@ export async function findCandidateDuplicates(
  */
 async function findKeywordCandidates(
   exec: LegacyUnscopedRead, source_id: string, entitySlug: string, factText: string, k: number,
-  opts: { embedding?: Float32Array; embeddingModel?: string | null; attributedTo?: FactAttribution | null },
+  opts: { embedding?: Float32Array; embeddingModel?: string | null; attributedTo?: FactAttribution | null; excludeMemberPages?: boolean; onlyPage?: string },
 ): Promise<FactRow[]> {
   if (opts.embedding && !opts.embeddingModel) return [];
   const speaker = opts.attributedTo
@@ -641,7 +678,7 @@ async function findKeywordCandidates(
         AND (f.valid_until IS NULL OR f.valid_until > now())
         AND f.source != ALL(${AUDIT_ROW_SOURCES}::text[])
         ${comparable}
-        ${speaker}
+        ${speaker}${opts.onlyPage ? sqlFragment` AND f.source_markdown_slug = ${opts.onlyPage}` : opts.excludeMemberPages ? sqlFragment` AND NOT ${trustedSql(onOwnedMemoryPageSql('f'))}` : sqlFragment``}
         AND q.q IS NOT NULL AND to_tsvector(${lang}::regconfig, f.fact) @@ q.q
       ORDER BY ts_rank_cd(to_tsvector(${lang}::regconfig, f.fact), q.q) DESC, f.created_at DESC, f.id DESC
       LIMIT ${k}
@@ -662,9 +699,10 @@ export async function findTrajectory(exec: LegacyUnscopedRead, opts: import('../
     const useArray = Array.isArray(opts.sourceIds) && opts.sourceIds.length > 0;
     const sourceIds = useArray ? opts.sourceIds! : null;
     const sourceId = opts.sourceId ?? 'default';
-    // Fail-closed (CV6 / v0.26.9 F7b posture): anything not strictly local
-    // is remote. An omitted flag (cast-bypassed context, caller that forgot
-    // to thread it) degrades to world-only reads, never to a private-fact leak.
+    // Fail-closed (CV6 / v0.26.9 F7b posture): `remote` means world-only facts here
+    // (callers pass worldOnlyFacts(ctx.remote), so the brain owner's remote read passes
+    // false); it gates only the visibility clause. An omitted flag degrades to
+    // world-only reads, never to a private-fact leak.
     const remoteFilter = opts.remote !== false;
 
     // Source-scope predicate: array path (federated) wins over scalar.
@@ -675,6 +713,7 @@ export async function findTrajectory(exec: LegacyUnscopedRead, opts: import('../
     const rows = (await exec.run<{
       id: number;
       valid_from: Date;
+      valid_until: Date | null;
       claim_metric: string | null;
       claim_value: number | null;
       claim_unit: string | null;
@@ -685,7 +724,7 @@ export async function findTrajectory(exec: LegacyUnscopedRead, opts: import('../
       source_markdown_slug: string | null;
       embedding: string | null;
     }>(sqlFragment`
-      SELECT id, valid_from,
+      SELECT id, COALESCE(valid_from, created_at) AS valid_from, valid_until,
              claim_metric, claim_value, claim_unit, claim_period,
              event_type,
              fact, source_session, source_markdown_slug,
@@ -695,19 +734,22 @@ export async function findTrajectory(exec: LegacyUnscopedRead, opts: import('../
       WHERE ${useArray ? sqlFragment`source_id = ANY(${sourceIds}::text[])` : sqlFragment`source_id = ${sourceId}`}
         AND entity_slug = ${opts.entitySlug}
         AND expired_at IS NULL
-        ${remoteFilter ? sqlFragment`AND visibility = 'world'` : sqlFragment``}${privacyClause(opts)}
+        ${remoteFilter ? visibilityClause(['world']) : sqlFragment``}${privacyClause(opts)}
+        AND ${trustedSql(projectionEligibleSql('facts', 'facts', undefined))}
+        AND (claim_metric IS NULL OR claim_metric !~* ${PROFILE_METRIC_SQL_PATTERN})
         ${metric !== null ? sqlFragment`AND claim_metric = ${metric}` : sqlFragment``}
         ${kind === 'metric' ? sqlFragment`AND claim_metric IS NOT NULL` : sqlFragment``}
         ${kind === 'event' ? sqlFragment`AND event_type IS NOT NULL` : sqlFragment``}
-        ${sinceDate ? sqlFragment`AND valid_from >= ${sinceDate}` : sqlFragment``}
-        ${untilDate ? sqlFragment`AND valid_from <= ${untilDate}` : sqlFragment``}
-      ORDER BY valid_from DESC, id DESC
+        ${sinceDate ? sqlFragment`AND COALESCE(valid_from, created_at) >= ${sinceDate}` : sqlFragment``}
+        ${untilDate ? sqlFragment`AND COALESCE(valid_from, created_at) <= ${untilDate}` : sqlFragment``}
+      ORDER BY COALESCE(valid_from, created_at) DESC, id DESC
       LIMIT ${limit}
     `)).rows;
 
     return [...rows].reverse().map(r => ({
       fact_id: Number(r.id),
       valid_from: r.valid_from instanceof Date ? r.valid_from : new Date(r.valid_from as unknown as string),
+      valid_until: r.valid_until === null ? null : r.valid_until instanceof Date ? r.valid_until : new Date(r.valid_until as unknown as string),
       metric: r.claim_metric,
       value: r.claim_value === null ? null : Number(r.claim_value),
       unit: r.claim_unit,
@@ -776,7 +818,7 @@ export interface FactRowSqlShape {
   visibility: FactVisibility;
   notability: 'high' | 'medium' | 'low';
   context: string | null;
-  valid_from: Date;
+  valid_from: Date | null;
   valid_until: Date | null;
   expired_at: Date | null;
   superseded_by: number | bigint | null;
@@ -795,6 +837,10 @@ export interface FactRowSqlShape {
   attributed_to?: FactAttribution | null;
   trust_tier?: string | null;
   write_origin?: unknown;
+  claim_metric?: string | null;
+  claim_value?: number | string | null;
+  claim_unit?: string | null;
+  claim_period?: string | null;
 }
 
 function originRecord(value: unknown): Record<string, unknown> | null {
@@ -856,6 +902,10 @@ export function rowToFact(raw: FactRowSqlShape): FactRow {
     ...(row.attributed_to ? { attributed_to: row.attributed_to } : {}),
     ...(row.trust_tier ? { trust_tier: storedTrustTier(row.trust_tier) } : {}),
     ...(row.write_origin !== undefined ? { write_origin: originRecord(row.write_origin) } : {}),
+    ...(row.claim_metric ? { claim_metric: row.claim_metric } : {}),
+    ...(row.claim_value != null ? { claim_value: Number(row.claim_value) } : {}),
+    ...(row.claim_unit ? { claim_unit: row.claim_unit } : {}),
+    ...(row.claim_period ? { claim_period: row.claim_period } : {}),
   };
 }
 

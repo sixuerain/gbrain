@@ -28,22 +28,25 @@ import { estimateTokens as cl100kTokens, cl100kAvailable } from '../chunkers/tok
 import { estimateTokens as heuristicTokens } from './token-budget.ts';
 import { redactRetrievalOutput } from './output-redaction.ts';
 import { buildSnippetMarker } from './snippet-cap.ts';
+import { deliveredQuoteText, deliveredQuoteTitle, fenceTranscriptRows, neutralizeTranscriptRows } from './transcript-quote.ts';
+import { stampPageTrust } from '../eligibility/stamp.ts';
 import { pageReadFilter } from './read-policy-sql.ts';
-import { chunkGenerationFilter, chunkManifestReads, currentTextProjectionFilter, safeChunksFilter, requiresSafeChunks } from './safe-chunks.ts';
-import { resolveExcludePrivatePages } from './private-visibility.ts';
+import { chunkGenerationFilter, chunkManifestReads, safeChunksFilter, requiresSafeChunks, servedTextProjectionFilter } from './safe-chunks.ts';
+import { resolveExcludePrivatePages, worldOnlyFacts } from './private-visibility.ts';
 import { safeSplitIndex } from '../text-safe.ts';
 import { loadFenceChunkOverlay, type FenceChunkOverlay } from '../eligibility/fence-overlay.ts';
 import { DEFAULT_INLINE_BODY_BYTES, locateChunksByStoredSpans, projectPageText, TIMELINE_SEPARATOR } from '../page-window/document.ts';
 import { readSegmentedWindows } from './segmented-evidence.ts';
 import { stripChunkHeader } from '../chunkers/code.ts';
 import { OperationError } from '../ops/contract.ts';
-import { blockDateHeaders, evidenceDateHeaderEnabled } from './evidence-date.ts';
+import { blockDateHeaders, evidenceDateHeaderEnabled, evidenceTitlesEnabled } from './evidence-date.ts';
 import { cutWholePages, resolvePageRankCut, type PageRankCut, type PageRankCutMeta } from './page-rank-cut.ts';
+import { evidenceTailTrimEnabled, trimEvidenceTail, type TailTrimMeta } from './evidence-tail-trim.ts';
 export { pagePlanHits } from './page-plan-hits.ts';
 import { applyEffectiveDate } from '../utils.ts';
 import { configPacking, MIN_EXPLICIT_AUTO_BUDGET, parseAutoPacking, type AutoPacking } from './evidence-packing.ts';
 
-export { AUTO_PACKINGS, AUTO_PACKING_CONFIG_KEY, DEFAULT_AUTO_PACKING, MIN_EXPLICIT_AUTO_BUDGET, autoPackingValueProblem, parseAutoPacking, type AutoPacking } from './evidence-packing.ts';
+export { AUTO_PACKINGS, AUTO_PACKING_CONFIG_KEY, DEFAULT_AUTO_PACKING, MIN_EXPLICIT_AUTO_BUDGET, QUERY_BUDGET_UNIT_CONFIG_KEY, autoPackingValueProblem, parseAutoPacking, queryBudgetUsesAuto, type AutoPacking } from './evidence-packing.ts';
 
 export const RETURN_UNITS = ['chunk', 'window', 'section', 'page', 'auto'] as const;
 export type ReturnUnit = typeof RETURN_UNITS[number];
@@ -115,10 +118,14 @@ export interface DeliveryMeta {
   budget_clamped?: { requested: number; max: number };
   /** Present (true) when every block starts with its one-line date header (`search.evidence_date_header`). */
   date_header?: true;
+  /** Present (true) when page block headers also carry the page title (`search.evidence_titles`). */
+  title_header?: true;
   /** Present only when an explicit budget engaged the cap: the packing that ran. */
   auto_packing?: AutoPacking;
   /** W5: present when `search.page_rank_cut` cut the page candidates (page-rank-cut.ts). */
   page_rank_cut?: PageRankCutMeta;
+  /** Present when `search.evidence_tail_trim` ran on this delivery (evidence-tail-trim.ts). */
+  tail_trim?: TailTrimMeta;
 }
 
 export type DeliveredSearchResult = SearchResult & { delivered: DeliveredEvidence };
@@ -137,10 +144,14 @@ export interface EvidencePlan {
   budgetClamped?: { requested: number; max: number };
   /** `search.evidence_date_header` is on: each block starts with its date header line. */
   dateHeader?: true;
+  /** `search.evidence_titles` is on with the date header: page block header lines end with the page title. */
+  titleHeader?: true;
   /** F2: set only by the search/query caller (withLongPagePolicy); recall, think and assemble_evidence never carry it. */
   longPage?: LongPagePolicy;
   /** W5: page unit + caller budget + `search.page_rank_cut: whole_pages` (page-rank-cut.ts). */
   rankCut?: PageRankCut;
+  /** `auto` with `search.evidence_tail_trim` on: low-scoring conversation blocks past the top 3 are dropped (evidence-tail-trim.ts). */
+  tailTrim?: true;
 }
 
 /** The cap runs only under `auto`, with a budget the caller passed and a packing other than `off`. */
@@ -275,6 +286,7 @@ export async function resolveEvidencePlan(engine: BrainEngine, input: ResolvePla
     }
   }
   const rankCut = unit === 'page' && budgetExplicit ? await resolvePageRankCut(engine, budget) : undefined;
+  const dateHeader = await evidenceDateHeaderEnabled(engine);
   return {
     requestedUnit: unit,
     unit,
@@ -284,8 +296,10 @@ export async function resolveEvidencePlan(engine: BrainEngine, input: ResolvePla
     budgetExplicit,
     packing,
     ...(budgetClamped ? { budgetClamped } : {}),
-    ...(await evidenceDateHeaderEnabled(engine) ? { dateHeader: true as const } : {}),
+    ...(dateHeader ? { dateHeader: true as const } : {}),
+    ...(dateHeader && await evidenceTitlesEnabled(engine) ? { titleHeader: true as const } : {}),
     ...(rankCut ? { rankCut } : {}),
+    ...(unit === 'auto' && await evidenceTailTrimEnabled(engine) ? { tailTrim: true as const } : {}),
   };
 }
 
@@ -339,9 +353,9 @@ export const LONG_PAGE_MIN_CHARS_CONFIG_KEY = 'search.long_page_min_chars';
 export const DEFAULT_LONG_PAGE_MIN_CHARS = 20_000;
 /** Long pages per call that get the unit, in rank order; later ones keep their chunk (`long_page_pages`). */
 export const LONG_PAGE_MAX_PAGES = 5;
-/** Stored-body bytes those pages may bring in; a page that would cross it keeps its chunk (`long_page_bytes`), since bodies are read whole and never sliced. */
+/** Stored-body bytes those pages may bring in, timeline included even at `detail: "low"` (the read returns it); a page that would cross it keeps its chunk (`long_page_bytes`), since bodies are read whole and never sliced. */
 export const LONG_PAGE_MAX_INPUT_BYTES = 1_000_000;
-/** Cooperative deadline for the size preflight plus the long-page fetch (`long_page_deadline`). */
+/** Cooperative deadline for the size preflight plus the long-page fetch and its fence-overlay reads (`long_page_deadline`). */
 export const LONG_PAGE_DEADLINE_MS = 2_000;
 
 export interface LongPagePolicy { unit: LongPageUnit; minChars: number }
@@ -368,11 +382,11 @@ export function longPageMinCharsValueProblem(value: string): string | null {
  * The F2 policy for a search/query call: only under an implied `auto` (no
  * `return_unit`, `search.return_unit` unset or `auto`, no explicit budget).
  * `snippet_chars` leaves it on; capDeliveredSnippets exempts widened rows.
- * Read errors and unknown values are `off`; an unusable threshold is the default.
+ * Unset is `section`; read errors and unknown values are `off`; an unusable threshold is the default.
  */
 export async function withLongPagePolicy(engine: BrainEngine, plan: EvidencePlan | null): Promise<EvidencePlan | null> {
   if (!plan || plan.unit !== 'auto' || plan.explicitUnit || plan.budgetExplicit) return plan;
-  const raw = (await engine.getConfig(LONG_PAGE_UNIT_CONFIG_KEY).catch(() => null))?.trim();
+  const raw = (await engine.getConfig(LONG_PAGE_UNIT_CONFIG_KEY).catch(() => 'off'))?.trim() ?? 'section';
   if (raw !== 'window' && raw !== 'section' && raw !== 'page') return plan;
   const min = (await engine.getConfig(LONG_PAGE_MIN_CHARS_CONFIG_KEY).catch(() => null)) ?? '';
   return { ...plan, longPage: { unit: raw, minChars: longPageMinCharsValueProblem(min) ? DEFAULT_LONG_PAGE_MIN_CHARS : Number(min.trim()) } };
@@ -401,8 +415,8 @@ export async function selectLongPages(engine: BrainEngine, plan: EvidencePlan | 
     const tl = scope.detail === 'low' ? null : `CASE WHEN COALESCE(p.timeline, '') !~ '\\S' THEN 0 ELSE ${TIMELINE_SEPARATOR.length} + `;
     const rows = await withTimeout(engine.executeRaw<{ id: number; chars: number; bytes: number }>(
       `SELECT p.id, char_length(COALESCE(p.compiled_truth, ''))${tl ? ` + ${tl}char_length(p.timeline) END` : ''} AS chars,
-              octet_length(COALESCE(p.compiled_truth, ''))${tl ? ` + ${tl}octet_length(p.timeline) END` : ''} AS bytes FROM pages p
-        WHERE p.id = ANY($1::int[]) AND ${filter} AND ${currentTextProjectionFilter('p')}${requiresSafeChunks(scope) ? ` AND ${safeChunksFilter('p')}` : ''}`,
+              octet_length(COALESCE(p.compiled_truth, '')) + ${tl ? `${tl}octet_length(p.timeline) END` : `octet_length(COALESCE(p.timeline, ''))`} AS bytes FROM pages p
+        WHERE p.id = ANY($1::int[]) AND ${filter} AND ${servedTextProjectionFilter('p')}${requiresSafeChunks(scope) ? ` AND ${safeChunksFilter('p')}` : ''}`,
       params), LONG_PAGE_DEADLINE_MS);
     sizes = new Map(rows.map(r => [Number(r.id), { chars: Number(r.chars), bytes: Number(r.bytes) }]));
   } catch (e) {
@@ -767,13 +781,17 @@ function planBlock(page: ChunkWindowPage, hits: SearchResult[], requested: Exclu
   if (page.chunks.length === 0 && page.row_limited) return fallbackBlock(best, hits, 'row_limit');
   const { text, timelineAt } = pageEvidenceText(page, includeTimeline);
   const textBytes = Buffer.byteLength(text, 'utf8');
-  const truthChunks = page.chunks.filter(c => c.chunk_source === 'compiled_truth');
-  const timelineChunks = page.chunks.filter(c => c.chunk_source === 'timeline');
-  // Large pages: above 1 MiB the text is never whitespace-folded whole; hits are anchored by their stored spans only.
-  const spans = textBytes > SPAN_ONLY_LOCATE_BYTES ? locateChunksByStoredSpans(text, timelineAt, page.chunks) : [
-    ...locateChunks(timelineAt < 0 ? text : text.slice(0, timelineAt - TIMELINE_SEPARATOR.length), truthChunks),
-    ...(timelineAt < 0 ? [] : locateChunks(text.slice(timelineAt), timelineChunks).map(sp => ({ ...sp, start: sp.start + timelineAt, end: sp.end + timelineAt }))),
-  ];
+  // Stored spans place a chunk where it was cut, so identical text under two headings anchors on the ranked one; a chunk with a
+  // missing or stale span takes its place from the in-order text search over every chunk. Above 1 MiB nothing is folded whole.
+  const stored = locateChunksByStoredSpans(text, timelineAt, page.chunks);
+  const placed = new Set(stored.map(sp => sp.id));
+  const spans = textBytes > SPAN_ONLY_LOCATE_BYTES || placed.size === page.chunks.length ? stored : [
+    ...stored,
+    ...[
+      ...locateChunks(timelineAt < 0 ? text : text.slice(0, timelineAt - TIMELINE_SEPARATOR.length), page.chunks.filter(c => c.chunk_source === 'compiled_truth')),
+      ...(timelineAt < 0 ? [] : locateChunks(text.slice(timelineAt), page.chunks.filter(c => c.chunk_source === 'timeline')).map(sp => ({ ...sp, start: sp.start + timelineAt, end: sp.end + timelineAt }))),
+    ].filter(sp => !placed.has(sp.id)),
+  ].sort((a, b) => a.chunk_index - b.chunk_index);
   const doc = buildDoc(text, spans);
   return blockFromDoc(page, hits, doc, hits.map(h => locateAnchor(doc, h, textBytes <= SPAN_ONLY_LOCATE_BYTES)), requested, radius, textBytes > DEFAULT_INLINE_BODY_BYTES);
 }
@@ -1164,6 +1182,8 @@ export interface DeliverOptions {
   timeoutMs?: number;
   /** F2: the long pages selectLongPages chose for these hits (search/query only). */
   longPages?: LongPageSelection;
+  /** The request's query: the tail trim's query-term guard reads it, and the trim never runs without it. */
+  query?: string;
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
@@ -1236,14 +1256,18 @@ export async function deliverEvidence(
     if (requests.length === 0) return new Map();
     if (timeoutMs <= 0) return 'fetch_timeout';
     try {
-      const rows = await withTimeout(engine.getChunkWindows(requests, {
-        ...(scope.sourceIds && scope.sourceIds.length > 0 ? { sourceIds: scope.sourceIds } : scope.sourceId ? { sourceId: scope.sourceId } : {}),
-        excludePrivate: scope.excludePrivate,
-        requireSafeChunks: requiresSafeChunks(scope),
-        chunkSources: scope.detail === 'low' ? ['compiled_truth'] : ['compiled_truth', 'timeline'],
-        maxRows: Math.min(MAX_ROWS, requests.reduce((n, r) => n + (r.to_index - r.from_index + 1), 0)),
-      }), timeoutMs);
-      for (const p of rows) if (!p.segmented) p.fenceOverlay = await loadFenceChunkOverlay(engine, { sourceId: p.source_id, slug: p.slug, compiled_truth: p.compiled_truth, timeline: p.timeline });
+      const read = async () => {
+        const rows = await engine.getChunkWindows(requests, {
+          ...(scope.sourceIds && scope.sourceIds.length > 0 ? { sourceIds: scope.sourceIds } : scope.sourceId ? { sourceId: scope.sourceId } : {}),
+          excludePrivate: scope.excludePrivate,
+          requireSafeChunks: requiresSafeChunks(scope),
+          chunkSources: scope.detail === 'low' ? ['compiled_truth'] : ['compiled_truth', 'timeline'],
+          maxRows: Math.min(MAX_ROWS, requests.reduce((n, r) => n + (r.to_index - r.from_index + 1), 0)),
+        });
+        for (const p of rows) if (!p.segmented) p.fenceOverlay = await loadFenceChunkOverlay(engine, { sourceId: p.source_id, slug: p.slug, compiled_truth: p.compiled_truth, timeline: p.timeline });
+        return rows;
+      };
+      const rows = await withTimeout(read(), timeoutMs);
       return new Map(rows.map(p => [p.page_id, p]));
     } catch (e) {
       return e instanceof EvidenceTimeout ? 'fetch_timeout' : 'fetch_failed';
@@ -1263,8 +1287,13 @@ export async function deliverEvidence(
     for (const h of g.hits) passthrough.push({ rank: hits.indexOf(h), hit: h, reason: 'long_page_chunk' });
   };
 
+  const unit = plan.unit === 'auto' ? 'page' : plan.unit;
+  const segmentedReads = new Map(groups.flatMap(g => {
+    const page = !fetchFailure && g.reason !== 'long_page' && g.pageId !== null ? pages?.get(g.pageId) : undefined;
+    return page?.segmented ? [[g, planSegmentedBlock(engine, page, g.hits, unit, plan.window, scope.detail !== 'low').catch(() => null)] as const] : [];
+  }));
   // C1 date headers: one line per block (passthrough rows included), paid for inside the budget like the title.
-  const headerFor = plan.dateHeader ? await blockDateHeaders(engine, hits, () => fallbacks.add('date_header_unavailable')) : () => '';
+  const headerFor = plan.dateHeader ? await blockDateHeaders(engine, hits, () => fallbacks.add('date_header_unavailable'), { titles: plan.titleHeader === true }) : () => '';
 
   const planned: Block[] = [];
   for (const g of groups) {
@@ -1287,8 +1316,7 @@ export async function deliverEvidence(
     } else {
       const page = pages?.get(g.pageId);
       if (!page) { dropped.not_readable = (dropped.not_readable ?? 0) + 1; continue; }
-      const unit = plan.unit === 'auto' ? 'page' : plan.unit;
-      const read = page.segmented ? await planSegmentedBlock(engine, page, g.hits, unit, plan.window, scope.detail !== 'low').catch(() => null) : planBlock(page, g.hits, unit, plan.window, scope.detail !== 'low');
+      const read = page.segmented ? await segmentedReads.get(g)! : planBlock(page, g.hits, unit, plan.window, scope.detail !== 'low');
       if (!read && opts.liveHits === false) { dropped.not_readable = (dropped.not_readable ?? 0) + 1; continue; }
       b = read ?? fallbackBlock(g.hits[0], g.hits, 'segment_read_failed');
     }
@@ -1316,12 +1344,21 @@ export async function deliverEvidence(
       ({ kept: candidates, meta: rankCutMeta } = cutWholePages(planned, shared, plan.rankCut, b => wholeCost(b, tokenizer, omitTok), b => floorOf(b, tokenizer).tokens));
       if (planned.length > candidates.length) dropped.rank_cut = planned.length - candidates.length;
     }
-    kept = allocate(candidates, shared, tokenizer, dropped, auto
-      ? b => {
-        if (b.reason === 'long_page') fallbacks.add('long_page_over_budget');
-        for (const h of b.hits) passthrough.push({ rank: hits.indexOf(h), hit: h, reason: b.reason === 'long_page' ? 'long_page_chunk' : 'conversation_over_budget' });
-      }
-      : undefined);
+    const spill = (b: Block) => {
+      if (b.reason === 'long_page') fallbacks.add('long_page_over_budget');
+      for (const h of b.hits) passthrough.push({ rank: hits.indexOf(h), hit: h, reason: b.reason === 'long_page' ? 'long_page_chunk' : 'conversation_over_budget' });
+    };
+    kept = allocate(candidates, shared, tokenizer, dropped, auto ? spill : undefined);
+    // Only a block's first passage is reserved: a later ranked passage the budget left out is spilled as its own chunk.
+    if (auto) for (const b of kept) {
+      const lost = new Set(b.anchors.flatMap((a, k) => (k > 0 && !a.pieces.every(i => b.selected.has(i)) ? [k] : [])));
+      if (lost.size === 0) continue;
+      const keep = new Set(b.anchors.flatMap((a, k) => (lost.has(k) ? [] : a.pieces)));
+      for (const k of lost) for (const i of b.anchors[k].pieces) if (!keep.has(i)) b.selected.delete(i);
+      spill({ ...b, hits: b.hits.filter((_, k) => lost.has(k)) });
+      b.hits = b.hits.filter((_, k) => !lost.has(k));
+      b.anchors = b.anchors.filter((_, k) => !lost.has(k));
+    }
   }
   let results: DeliveredSearchResult[] = kept.map(b => {
     const out = emit(b, tokenizer);
@@ -1356,6 +1393,11 @@ export async function deliverEvidence(
     results = ranked.sort((a, b) => a.rank - b.rank).map(x => x.r);
   }
 
+  let tailTrim: TailTrimMeta | undefined;
+  if (plan.tailTrim && opts.query) {
+    ({ results, meta: tailTrim } = trimEvidenceTail(results, opts.query));
+    if (tailTrim.dropped > 0) dropped.tail_trim = tailTrim.dropped;
+  }
   const tokensDelivered = results.reduce((n, r) => n + r.delivered.tokens, 0);
   const budgetUsed = tokensDelivered + results.reduce((n, r) => n + countEvidenceTokens(r.title ?? '', tokenizer), 0);
   const droppedTotal = Object.values(dropped).reduce((n, v) => n + v, 0);
@@ -1375,7 +1417,9 @@ export async function deliverEvidence(
     ...(plan.budgetClamped ? { budget_clamped: plan.budgetClamped } : {}),
     ...(capped ? { auto_packing: plan.packing } : {}),
     ...(plan.dateHeader ? { date_header: true as const } : {}),
+    ...(plan.titleHeader ? { title_header: true as const } : {}),
     ...(rankCutMeta ? { page_rank_cut: rankCutMeta } : {}),
+    ...(tailTrim ? { tail_trim: tailTrim } : {}),
   };
   return { results: capped ? capEvidenceToBudget(results, delivery) : results, delivery };
 }
@@ -1436,9 +1480,12 @@ function redactDelivered(results: DeliveredSearchResult[], tokenizer: 'cl100k' |
  * EVIDENCE_CUT_MARKER when a body still fits (rank one always is), otherwise
  * dropped as `budget_recount`. `budget_used`, `tokens_delivered`, `blocks`
  * and `dropped` are rewritten from the recount. Runs only when the delivery
- * carries `auto_packing`; everything else is returned as is.
+ * carries `auto_packing`; everything else is returned as is. With `quote`
+ * (search/query and assemble_evidence) a conversation row counts inside its
+ * quote fence (#7600), and with `untrusted` (a remote reader) so does a row below the owner's tier (GST-687), its title included (#8384);
+ * deliverEvidence's own cap (recall) counts the text as returned.
  */
-export function capEvidenceToBudget<T extends SearchResult & { delivered?: DeliveredEvidence }>(results: T[], delivery: DeliveryMeta): T[] {
+export function capEvidenceToBudget<T extends SearchResult & { delivered?: DeliveredEvidence }>(results: T[], delivery: DeliveryMeta, quote = false, untrusted = false): T[] {
   if (!delivery.auto_packing) return results;
   const tokenizer = delivery.tokenizer;
   const count = (text: string | undefined) => countEvidenceTokens(text ?? '', tokenizer);
@@ -1447,24 +1494,36 @@ export function capEvidenceToBudget<T extends SearchResult & { delivered?: Deliv
   let lost = 0;
   const out: T[] = [];
   for (const r of results) {
-    const titleTok = count(r.title);
-    const textTok = count(r.chunk_text);
+    const asDelivered = (text: string) => (quote ? deliveredQuoteText(r, text, delivery.date_header === true, untrusted) : text), asTitle = (title: string) => (quote ? deliveredQuoteTitle(r, title, untrusted) : title);
+    const titleTok = count(asTitle(r.title ?? ''));
+    const textTok = count(asDelivered(r.chunk_text));
     if (titleTok + textTok <= remaining) {
       remaining -= titleTok + textTok;
       out.push(!r.delivered || r.delivered.tokens === textTok ? r : { ...r, delivered: { ...r.delivered, tokens: textTok } });
       continue;
     }
-    if (out.length > 0 && remaining - titleTok - cutTok < CUT_BODY_MIN) { lost++; continue; }
-    const title = titleTok > Math.max(0, remaining - cutTok - CUT_BODY_MIN) ? sliceToTokenCount(r.title ?? '', Math.max(0, remaining - cutTok - CUT_BODY_MIN), tokenizer) : r.title ?? '';
     const source = (r.chunk_text ?? '').endsWith(EVIDENCE_CUT_MARKER) ? (r.chunk_text ?? '').slice(0, -EVIDENCE_CUT_MARKER.length) : r.chunk_text ?? '';
-    const body = sliceToTokenCount(source, Math.max(0, remaining - count(title) - cutTok), tokenizer).replace(/\s+$/, '');
-    const text = body + EVIDENCE_CUT_MARKER;
-    remaining -= count(title) + count(text);
+    const quoted = asDelivered(source) !== source;
+    const fenceTok = quoted ? count(asDelivered(source)) - count(source) : 0;
+    if (out.length > 0 && remaining - titleTok - cutTok - fenceTok < CUT_BODY_MIN) { lost++; continue; }
+    const titleRoom = Math.max(0, remaining - cutTok - fenceTok - (titleTok - count(r.title)) - CUT_BODY_MIN);
+    const title = count(r.title) > titleRoom ? sliceToTokenCount(r.title ?? '', titleRoom, tokenizer) : r.title ?? '';
+    let room = remaining - count(asTitle(title)) - cutTok - fenceTok;
+    let body = '';
+    let text = '';
+    for (;;) {
+      body = sliceToTokenCount(source, Math.max(0, room), tokenizer).replace(/\s+$/, '');
+      text = body + EVIDENCE_CUT_MARKER;
+      const over = count(asTitle(title)) + count(asDelivered(text)) - remaining;
+      if (!quoted || over <= 0 || room <= 0) break;
+      room -= over;
+    }
+    remaining -= count(asTitle(title)) + count(asDelivered(text));
     const row = { ...r, title, chunk_text: text } as T;
     if (r.delivered) {
       const spans = r.delivered.match_spans.filter(s => s.start < body.length).map(s => ({ ...s, end: Math.min(s.end, body.length) }));
       const unmapped = [...new Set([...(r.delivered.unmapped_chunk_ids ?? []), ...r.delivered.match_spans.map(s => s.chunk_id).filter(id => !spans.some(s => s.chunk_id === id))])];
-      row.delivered = { ...r.delivered, match_spans: spans, tokens: count(text), truncated: true, ...(unmapped.length > 0 ? { unmapped_chunk_ids: unmapped } : {}) };
+      row.delivered = { ...r.delivered, match_spans: spans, tokens: count(asDelivered(text)), truncated: true, ...(unmapped.length > 0 ? { unmapped_chunk_ids: unmapped } : {}) };
     }
     out.push(row);
   }
@@ -1559,7 +1618,8 @@ export function unsupportedDelivery(plan: EvidencePlan, reason: string): Deliver
 // Frozen-candidate interface (gbrain-evals E1/E3 parity)
 // ---------------------------------------------------------------------------
 
-export interface FrozenHit { source_id: string; slug: string; chunk_id: number }
+/** `score` (library only): the hit's search score, so the tail trim can run on a frozen list. */
+export interface FrozenHit { source_id: string; slug: string; chunk_id: number; score?: number }
 
 export interface AssembleEvidenceInput {
   hits: FrozenHit[];
@@ -1574,6 +1634,8 @@ export interface AssembleEvidenceInput {
    * evaluation can compare packings on one frozen hit list.
    */
   auto_packing?: AutoPacking;
+  /** Library only: the query the hits answered (the tail trim's guard reads it). */
+  query?: string;
 }
 
 export interface AssembleEvidenceOutput {
@@ -1612,7 +1674,7 @@ export async function resolveFrozenHits(
        JOIN pages p ON p.source_id = h.source_id AND p.slug = h.slug
        LEFT JOIN content_chunks cc ON cc.page_id = p.id AND ${chunkGenerationFilter('p', 'cc', await chunkManifestReads(engine))}
             AND CASE WHEN h.chunk_id > 0 THEN cc.id = h.chunk_id ELSE cc.chunk_index = 0 END
-      WHERE ${filter} AND ${currentTextProjectionFilter('p')} ${safe}`,
+      WHERE ${filter} AND ${servedTextProjectionFilter('p')} ${safe}`,
     params,
   );
   const byOrd = new Map<number, Record<string, unknown>>();
@@ -1632,7 +1694,7 @@ export async function resolveFrozenHits(
       chunk_source: (r.chunk_source ?? 'compiled_truth') as SearchResult['chunk_source'],
       chunk_id: r.chunk_id == null ? 0 : Number(r.chunk_id),
       chunk_index: r.chunk_index == null ? 0 : Number(r.chunk_index),
-      score: 0,
+      score: Number.isFinite(h.score) ? h.score! : 0,
       stale: false,
     };
     // The page date, normalized exactly as live search rows are, so frozen
@@ -1675,13 +1737,15 @@ export async function assembleEvidenceForHits(engine: BrainEngine, input: Assemb
     autoPacking: input.auto_packing,
   });
   const { rows, unresolved } = await resolveFrozenHits(engine, input.hits, scope);
+  // GST-687: a remote reader's rows carry their page trust before the fence and the budget read it (quoteLabel's tier arm).
+  const trusted = <R extends SearchResult>(results: R[]) => (remote ? stampPageTrust(engine, results, input.caller?.minTrust, undefined, worldOnlyFacts(remote)) : Promise.resolve(results));
   if (!plan) {
-    const out = redactRetrievalOutput(rows, {});
-    return { results: out.results, delivery: null, unresolved };
+    const out = redactRetrievalOutput(neutralizeTranscriptRows(await trusted(rows)), {});
+    return { results: fenceTranscriptRows(out.results, undefined, remote), delivery: null, unresolved };
   }
-  const d = await deliverEvidence(engine, rows, plan, scope, { liveHits: true });
-  const out = redactRetrievalOutput(d.results, d.delivery);
-  return { results: capEvidenceToBudget(out.results, out.meta), delivery: out.meta, unresolved };
+  const d = await deliverEvidence(engine, rows, plan, scope, { liveHits: true, ...(input.query ? { query: input.query } : {}) });
+  const out = redactRetrievalOutput(neutralizeTranscriptRows(await trusted(d.results), d.delivery.date_header === true), d.delivery);
+  return { results: fenceTranscriptRows(capEvidenceToBudget(out.results, out.meta, true, remote), { count: text => countEvidenceTokens(text, out.meta.tokenizer), delivery: out.meta }, remote), delivery: out.meta, unresolved };
 }
 
 /** SHA-256 over the delivered evidence (see docs/evidence-delivery.md). */

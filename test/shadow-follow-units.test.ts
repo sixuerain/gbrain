@@ -1,0 +1,1199 @@
+/**
+ * Shadow follow without the Rust addon: the follow child against a fake store, the status builder and its state
+ * words, the lag histogram, the supervisor's request channel, and the `status --json` shape.
+ *
+ * Protects: apply counting and lag samples, fingerprint mismatch counting (a fake store answering wrong), the
+ * coverage watermark rules (first reason wins; a restore must postdate the last invalidation; a client child writes
+ * nothing), epoch totals, the supervisor's resp routing and its rejection of pending calls when the child dies.
+ * Regression it catches: a watermark that claims coverage after a lost write, a status that calls a dead follower
+ * "following", an rpc that hangs when the child exits. Real-store scenarios: test/shadow-follow.test.ts.
+ */
+import { afterEach, describe, expect, jest, spyOn, test } from 'bun:test';
+import { EventEmitter } from 'node:events';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { runEngineShadow } from '../src/commands/engine-shadow.ts';
+import { countFingerprintMismatches, differingCodePoints, probeRecord, PROBE_CORPUS, type CharRow } from '../src/shadow/fingerprints.ts';
+import { FollowChild, type FollowStore } from '../src/shadow/follow-child.ts';
+import { appendPass, buildFollowStatus, lagBucket, lagP99, NOT_RUN_PROBE, readFollowerFile, type FollowStatus } from '../src/shadow/follow-status.ts';
+import { openReadSource } from '../src/shadow/read-pool.ts';
+import { ShadowFollower } from '../src/shadow/follower.ts';
+import type { Invalidation } from '../src/shadow/invalidations.ts';
+import { Reconciler } from '../src/shadow/reconcile.ts';
+import * as reconcileModule from '../src/shadow/reconcile.ts';
+import { writeSeedRecord, type SeedRecord } from '../src/shadow/seed.ts';
+import { SHADOW_STATE_VERSION, shadowBrainKey, shadowDirFor, writeShadowState, type ShadowState } from '../src/shadow/state.ts';
+import { ShadowSupervisor } from '../src/shadow/supervisor.ts';
+import { withEnv } from './helpers/with-env.ts';
+
+const dirs: string[] = [];
+afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+const tmp = (): string => { const d = mkdtempSync(join(tmpdir(), 'gbrain-follow-units-')); dirs.push(d); return d; };
+
+const SEED = { version: 1, seed_id: 'seed-1', started_at: '2026-01-01T00:00:00.000Z', finished_at: '2026-01-01T00:01:00.000Z', unseeded_gap_rows_total: 0, unseeded_gap_rows: {}, relations: {}, digests: true } as unknown as SeedRecord;
+const STATE = { version: SHADOW_STATE_VERSION, enabled: true, started_at: 'x', sample_rate: 0.1, queue_bound: 1, plan_hash: 'h', brain: 'b', primary_engine: 'pglite' } as ShadowState;
+const RESULT = { upserted: 1, deleted: 0, skipped_older: 0, displaced: 0, dropped: 0, unmapped_columns: [], losses: {} };
+
+function fakeStore(over: Partial<FollowStore> = {}): FollowStore {
+  return {
+    replaceRelationRows: async () => RESULT, replaceInterval: async () => RESULT, relationDigest: async () => ({ rows: 0, digest: '' }),
+    relationEntries: async () => [], allocatorCheck: async () => [], holdOwnerOnly: async () => false, factFingerprints: async (texts) => texts.map(() => ({ fingerprint: 'a', fingerprint_v1: 'b' })),
+    seedPlan: async () => ({ relations: [], carried: [], not_copied: [], gap_columns: [] }) as never, ...over,
+  };
+}
+
+function childOn(dir: string, over: Partial<FollowStore> = {}, owner = true, now = () => Date.now()) {
+  const lines: Array<Record<string, unknown>> = [];
+  const child = new FollowChild({ dir, store: async () => fakeStore(over), owner: () => owner, writeControl: (l) => lines.push(JSON.parse(l)), now });
+  return { child, lines };
+}
+const apply = (committed_at: number, extra: Record<string, unknown> = {}) => ({ t: 'apply' as const, seq: 1, committed_at, relation: 'pages', generation: 1, keys: [], rows: [{ fact: 'x' }], digests: [], ...extra });
+const rpc = (id: number, method: string, args: Record<string, unknown> = {}) => ({ t: 'rpc' as const, id, method, args });
+
+describe('lag histogram', () => {
+  test('buckets are powers of two and p99 is the upper bound of its bucket', () => {
+    expect([0, 0.5, 1, 3, 4, 1000].map(lagBucket)).toEqual([0, 0, 1, 2, 3, 10]);
+    expect(lagP99([])).toBeNull();
+    const counts: number[] = [];
+    counts[lagBucket(3)] = 99;
+    counts[lagBucket(1000)] = 1;
+    expect(lagP99(counts)).toBe(4);
+    counts[lagBucket(1000)] = 2;
+    expect(lagP99(counts)).toBe(1024);
+  });
+});
+
+describe('follow child', () => {
+  test('applies rows, counts them and samples lag; the watermark advances only while valid', async () => {
+    const dir = tmp();
+    writeSeedRecord(dir, SEED);
+    const { child, lines } = childOn(dir, {}, true, () => 10_000);
+    child.handle(rpc(1, 'watermark', { valid: true, since: 9_500 })); // a pass that started before this session: refused
+    child.handle(rpc(2, 'watermark', { valid: true, since: 10_500 }));
+    child.handle(apply(9_000));
+    await child.close();
+    const file = readFollowerFile(dir)!;
+    // The pass restored coverage through 10_500; a write that committed earlier, applied after it, never moves the watermark back.
+    expect(file).toMatchObject({ epoch_id: 'seed-1', seed_id: 'seed-1', applied_rows: 1, last_seq: 1, watermark: { valid: true, through: new Date(10_500).toISOString() } });
+    expect(file.lag.epoch[lagBucket(1000)]).toBe(1);
+    expect(lines[1]).toMatchObject({ t: 'resp', id: 2, ok: true });
+  });
+
+  test('two writes that commit out of call order: the watermark never claims the one still queued, and never moves back', async () => {
+    const dir = tmp();
+    writeSeedRecord(dir, SEED);
+    let clock = 10_000;
+    const during: Array<string | null> = [];
+    let calls = 0;
+    // Each apply moves the clock past the flush interval, so follower.json shows the watermark after every apply.
+    const { child } = childOn(dir, {
+      replaceRelationRows: async () => { if (calls++ > 0) during.push(readFollowerFile(dir)!.watermark.through); clock += 5_000; return RESULT; },
+    }, true, () => clock);
+    child.handle(rpc(1, 'watermark', { valid: true, since: 10_500 }));
+    child.handle(apply(12_000, { seq: 1 })); // called first, committed later
+    child.handle(apply(11_951, { seq: 2 })); // called second, committed 49 ms earlier
+    await child.close();
+    // While the second write waited, the watermark stayed before its commit time: the store did not hold its row yet.
+    expect(during).toHaveLength(1);
+    expect(Date.parse(during[0]!)).toBeLessThan(11_951);
+    // Once both are applied, every write up to the later commit time is in the store, and the watermark says so.
+    expect(readFollowerFile(dir)!.watermark).toMatchObject({ valid: true, through: new Date(12_000).toISOString() });
+  });
+
+  test('an evidence epoch that differs from the seed id still follows, digests and replaces intervals under the real seed id', async () => {
+    const dir = tmp();
+    writeSeedRecord(dir, SEED);
+    writeFileSync(join(dir, 'follower.json'), JSON.stringify({
+      version: 1, epoch_id: 'manifest-epoch', seed_id: 'seed-1', epoch_started_at: 't', updated_at: new Date().toISOString(), applied_rows: 3, queue_depth: 0, lag_ms: 0,
+      last_seq: 1, watermark: { valid: true, through: null, invalidated_reason: null }, lag: { epoch: [], hours: {} }, fingerprints: { checked_rows: 0, mismatches: 0 },
+      probe: { state: 'not_run', checked_at: null, server_version: null, collation: null, mismatches: 0 }, allocators: { verified: false, checked_at: null },
+    }));
+    const seen: string[] = [];
+    const named = (name: string) => async (id: string) => { seen.push(`${name}:${id}`); return name === 'relationDigest' ? { rows: 0, digest: '' } : RESULT; };
+    const { child, lines } = childOn(dir, {
+      replaceRelationRows: named('replace') as never, relationDigest: named('relationDigest') as never, replaceInterval: named('interval') as never,
+    });
+    child.handle(apply(1));
+    child.handle(rpc(1, 'relationDigest', { relation: 'pages' }));
+    child.handle(rpc(2, 'replaceInterval', { relation: 'pages', generation: 1, rows: [], digests: [] }));
+    await child.close();
+    expect(seen).toEqual(['replace:seed-1', 'relationDigest:seed-1', 'interval:seed-1']);
+    expect(lines.map((l) => l.ok)).toEqual([true, true]);
+    expect(readFollowerFile(dir)).toMatchObject({ applied_rows: 5, seed_id: 'seed-1' }); // the 3 rows it kept, plus the apply and the interval
+    expect(buildFollowStatus(dir, STATE).follower).toMatchObject({ applied_rows: 5 });
+    expect(buildFollowStatus(dir, STATE).follower.state).not.toBe('stopped'); // a new owner session is `invalid` until a pass settles it; `stopped` would mean the file was ignored
+  });
+
+  test('a follower.json from before the seed id was written still counts as the same seed', async () => {
+    const dir = tmp();
+    writeSeedRecord(dir, SEED);
+    writeFileSync(join(dir, 'follower.json'), JSON.stringify({
+      version: 1, epoch_id: 'seed-1', epoch_started_at: 't', updated_at: new Date().toISOString(), applied_rows: 7, queue_depth: 0, lag_ms: 0, last_seq: 1,
+      watermark: { valid: true, through: null, invalidated_reason: null }, lag: { epoch: [], hours: {} }, fingerprints: { checked_rows: 0, mismatches: 0 },
+      probe: { state: 'not_run', checked_at: null, server_version: null, collation: null, mismatches: 0 }, allocators: { verified: false, checked_at: null },
+    }));
+    const { child } = childOn(dir);
+    await child.close();
+    expect(readFollowerFile(dir)).toMatchObject({ applied_rows: 7, seed_id: 'seed-1' });
+  });
+
+  test('a fingerprint the store computes differently is counted, per row, in the epoch totals', async () => {
+    const dir = tmp();
+    writeSeedRecord(dir, SEED);
+    const { child } = childOn(dir);
+    child.handle(apply(1, { rows: [{ fact: 'a' }, { fact: 'b' }], fp: [['a', 'b'], ['x', 'y']] }));
+    await child.close();
+    expect(readFollowerFile(dir)!.fingerprints).toEqual({ checked_rows: 2, mismatches: 1 });
+    expect(countFingerprintMismatches([['a', 'b']], [{ fingerprint: 'a', fingerprint_v1: 'c' }])).toBe(1);
+    expect(countFingerprintMismatches([['a', 'b']], [])).toBe(1);
+  });
+
+  test('a new session is invalid until a pass starts after it; a later invalidation needs a later pass; the first reason stays', async () => {
+    const dir = tmp();
+    writeSeedRecord(dir, SEED);
+    let clock = 5_000;
+    const { child, lines } = childOn(dir, { replaceRelationRows: async () => { throw Object.assign(new Error('x'), { code: 'invalid_state' }); } }, true, () => clock);
+    child.handle(rpc(1, 'watermark', { valid: true, since: 4_000 })); // older than the session start
+    await child.close(); // events run in order but later than the call: settle between clock changes
+    clock = 6_000;
+    child.handle(apply(1)); // fails: a full obligation at 6000
+    child.handle(rpc(2, 'watermark', { valid: true, since: 5_500 }));
+    child.handle(rpc(3, 'watermark', { valid: true, since: 6_500 }));
+    child.handle({ t: 'watermark', valid: false, reason: 'later_reason' });
+    child.handle(rpc(4, 'state'));
+    await child.close();
+    const state = (id: number) => lines.find((l) => l.id === id);
+    expect(state(1)).toMatchObject({ ok: true, value: { valid: false, invalidated_reason: 'not_reconciled' } });
+    expect(state(2)).toMatchObject({ value: { valid: false, invalidated_reason: 'not_reconciled' } });
+    expect(state(3)).toMatchObject({ value: { valid: true, invalidated_reason: null } });
+    expect(state(4)).toMatchObject({ value: { valid: false, invalidated_reason: 'later_reason' } });
+  });
+
+  test('a dirty relation is settled by a pass for it that started after it; a full pass settles everything older', async () => {
+    const dir = tmp();
+    writeSeedRecord(dir, SEED);
+    let clock = 1_000;
+    const { child, lines } = childOn(dir, {}, true, () => clock);
+    child.handle(rpc(1, 'watermark', { valid: true, since: 1_500 })); // the session start
+    clock = 2_000;
+    child.handle({ t: 'watermark', valid: false, reason: 'relation_dirty', relation: 'pages' });
+    await child.close();
+    clock = 3_000;
+    child.handle({ t: 'watermark', valid: false, reason: 'relation_dirty', relation: 'tags' });
+    child.handle(rpc(2, 'watermark', { valid: true, since: 2_500, relations: ['pages', 'tags'] })); // tags was marked after it started
+    child.handle(rpc(3, 'watermark', { valid: true, since: 3_500, relations: ['tags'] }));
+    child.handle(rpc(4, 'watermark', { valid: true, since: 3_600 }));
+    await child.close();
+    const state = (id: number) => (lines.find((l) => l.id === id) as { value: { valid: boolean; invalidated_reason: string | null } }).value;
+    expect(state(2)).toMatchObject({ valid: false, invalidated_reason: 'relation_dirty' });
+    expect(state(3)).toMatchObject({ valid: true });
+    expect(state(4)).toMatchObject({ valid: true });
+  });
+
+  test('every owner session starts invalid, even after a clean stop', async () => {
+    const dir = tmp();
+    writeSeedRecord(dir, SEED);
+    const first = childOn(dir);
+    first.child.handle(rpc(1, 'watermark', { valid: true, since: Date.now() + 10 }));
+    await first.child.close();
+    expect(readFollowerFile(dir)!.watermark.valid).toBe(true);
+    const second = childOn(dir);
+    second.child.tick();
+    expect(readFollowerFile(dir)!.watermark).toMatchObject({ valid: false, invalidated_reason: 'follower_session_start' });
+  });
+
+  test('another process\'s child leaves lines; the owner reads them before it advances the watermark and holds a lease past them', async () => {
+    const dir = tmp();
+    writeSeedRecord(dir, SEED);
+    let clock = 10_000;
+    const owner = childOn(dir, {}, true, () => clock);
+    const client = childOn(dir, {}, false, () => clock);
+    owner.child.handle(rpc(1, 'watermark', { valid: true, since: 10_500 }));
+    await owner.child.close();
+    clock = 20_000;
+    client.child.handle(apply(1)); // a client child cannot apply: it tells the owner
+    await client.child.close();
+    expect(readFileSync(join(dir, 'follower-invalidations.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1);
+    owner.child.handle(rpc(2, 'watermark', { valid: true, since: 20_500 })); // inside the one-second lease after the line
+    await owner.child.close();
+    clock = 22_000;
+    owner.child.handle(rpc(3, 'watermark', { valid: true, since: 21_500 }));
+    await owner.child.close();
+    const state = (id: number) => (owner.lines.find((l) => l.id === id) as { value: { valid: boolean; invalidated_reason: string | null } }).value;
+    expect(state(2)).toMatchObject({ valid: false });
+    expect(state(3)).toMatchObject({ valid: true });
+  });
+
+  test('a malformed line or an unreadable invalidations file leaves the watermark waiting for a full pass', async () => {
+    const dir = tmp();
+    writeSeedRecord(dir, SEED);
+    const file = join(dir, 'follower-invalidations.jsonl');
+    let clock = 10_000;
+    const { child, lines } = childOn(dir, {}, true, () => clock);
+    const state = (id: number) => (lines.find((l) => l.id === id) as { value: { valid: boolean; invalidated_reason: string | null } }).value;
+    child.handle(rpc(1, 'watermark', { valid: true, since: 10_500 })); // no file yet: nothing to read
+    await child.close();
+    expect(state(1)).toMatchObject({ valid: true });
+    clock = 20_000;
+    writeFileSync(file, 'not json\n');
+    child.handle(rpc(2, 'watermark', { valid: true, since: 15_000 }));
+    await child.close();
+    expect(state(2)).toMatchObject({ valid: false, invalidated_reason: 'full_required' });
+    child.handle(rpc(3, 'watermark', { valid: true, since: 20_500 }));
+    await child.close();
+    expect(state(3)).toMatchObject({ valid: true });
+    clock = 30_000;
+    rmSync(file);
+    mkdirSync(file); // present but not readable as a file
+    child.handle(rpc(4, 'watermark', { valid: true, since: 25_000 }));
+    await child.close();
+    expect(state(4)).toMatchObject({ valid: false, invalidated_reason: 'full_required' });
+  });
+
+  test('rows the store displaced make the relation dirty, and the parent is told', async () => {
+    const dir = tmp();
+    writeSeedRecord(dir, SEED);
+    let clock = 1_000;
+    const { child, lines } = childOn(dir, { replaceRelationRows: async () => ({ ...RESULT, displaced: 1 }) }, true, () => clock);
+    child.handle(rpc(1, 'watermark', { valid: true, since: 1_500 }));
+    await child.close();
+    clock = 2_000;
+    child.handle(apply(1_900, { relation: 'content_chunks' }));
+    child.handle(rpc(2, 'watermark', { valid: true, since: 2_500, relations: ['tags'] }));
+    child.handle(rpc(3, 'watermark', { valid: true, since: 2_600, relations: ['content_chunks'] }));
+    await child.close();
+    expect(lines.find((l) => l.t === 'dirty')).toEqual({ t: 'dirty', relation: 'content_chunks' });
+    expect(lines.find((l) => l.id === 2)).toMatchObject({ value: { valid: false, invalidated_reason: 'relation_dirty' } });
+    expect(lines.find((l) => l.id === 3)).toMatchObject({ value: { valid: true } });
+  });
+
+  test('a child that does not own the store answers not_owner and writes nothing', async () => {
+    const dir = tmp();
+    writeSeedRecord(dir, SEED);
+    const { child, lines } = childOn(dir, {}, false);
+    child.handle(apply(1));
+    child.handle(rpc(1, 'relationDigest', { relation: 'pages' }));
+    await child.close();
+    expect(lines[0]).toMatchObject({ ok: false, error: { code: 'not_owner' } });
+    expect(readFollowerFile(dir)).toBeNull();
+  });
+});
+
+describe('reconciler schedule', () => {
+  // A full pass starts with 'state' again (its barrier) and stops at seedPlan here.
+  async function firstCheck(o: { valid: boolean; lastFullAgoMs?: number; lastFullAt?: string; progress?: boolean; ready?: () => Promise<void> }) {
+    const dir = tmp();
+    if (o.lastFullAgoMs !== undefined || o.lastFullAt !== undefined) {
+      const at = o.lastFullAt ?? new Date(Date.now() - o.lastFullAgoMs!).toISOString();
+      appendPass(dir, { id: 'p', kind: 'full', started_at: at, finished_at: at, repaired_rows: 0, repaired_by_relation: {}, follower_misses: 0 });
+    }
+    if (o.progress) { mkdirSync(join(dir, 'reconcile'), { recursive: true }); writeFileSync(join(dir, 'reconcile', 'progress.json'), JSON.stringify({ version: 1 })); }
+    const calls: string[] = [];
+    const rpc = (async (method: string) => {
+      calls.push(method);
+      if (method === 'state') return { valid: o.valid, through: null, invalidated_reason: null };
+      throw Object.assign(new Error('stop here'), { code: 'stopped' });
+    }) as never;
+    const reconciler = new Reconciler({ dir, rpc, ready: o.ready, reads: { pauseMs: 0, read: async () => { throw new Error('no reads'); }, close: async () => undefined } });
+    reconciler.startNightly();
+    return { calls, reconciler };
+  }
+  const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+
+  test('a process that stays up checks the watermark five seconds after start (a short serve session lasts 10-20 s) and runs a full pass if it is invalid', async () => {
+    jest.useFakeTimers();
+    try {
+      for (const valid of [false, true]) {
+        const { calls, reconciler } = await firstCheck({ valid, lastFullAgoMs: 60_000 });
+        jest.advanceTimersByTime(4_000);
+        await flush();
+        expect(calls).toEqual([]);
+        jest.advanceTimersByTime(2_000);
+        await flush();
+        expect(calls.includes('seedPlan')).toBe(!valid);
+        reconciler.stop();
+      }
+    } finally { jest.useRealTimers(); }
+  });
+
+  test('a valid watermark still gets a full pass at the first check when none ran, the last is 24 h old, or one was left half done', async () => {
+    jest.useFakeTimers();
+    try {
+      for (const o of [{ valid: true }, { valid: true, lastFullAgoMs: 25 * 3_600_000 }, { valid: true, lastFullAgoMs: 60_000, progress: true }]) {
+        const { calls, reconciler } = await firstCheck(o);
+        jest.advanceTimersByTime(6_000);
+        await flush();
+        expect(calls.includes('seedPlan')).toBe(true);
+        reconciler.stop();
+      }
+    } finally { jest.useRealTimers(); }
+  });
+
+  test('a last full pass that finished in the future (a clock set back) or at an unreadable time makes a full pass due, at the first check and at the 15-minute tick', async () => {
+    jest.useFakeTimers();
+    try {
+      const times = [new Date(Date.now() + 3_600_000).toISOString(), new Date(Date.now() + 30 * 86_400_000).toISOString(), 'not-a-time'];
+      for (const lastFullAt of times) {
+        const first = await firstCheck({ valid: true, lastFullAt });
+        jest.advanceTimersByTime(6_000);
+        await flush();
+        expect({ lastFullAt, at: 'first check', ran: first.calls.includes('seedPlan') }).toEqual({ lastFullAt, at: 'first check', ran: true });
+        first.reconciler.stop();
+        // The tick on its own: the first check never gets past its wait.
+        const tick = await firstCheck({ valid: true, lastFullAt, ready: () => new Promise<void>(() => undefined) });
+        jest.advanceTimersByTime(15 * 60_000 + 1_000);
+        await flush();
+        expect({ lastFullAt, at: 'tick', ran: tick.calls.includes('seedPlan') }).toEqual({ lastFullAt, at: 'tick', ran: true });
+        tick.reconciler.stop();
+      }
+    } finally { jest.useRealTimers(); }
+  });
+
+  test('the first check waits for the seal confirmation, and a process stopped before it runs nothing', async () => {
+    jest.useFakeTimers();
+    try {
+      let release!: () => void;
+      const ready = new Promise<void>((resolve) => { release = resolve; });
+      const { calls, reconciler } = await firstCheck({ valid: false, ready: () => ready });
+      jest.advanceTimersByTime(6_000);
+      await flush();
+      expect(calls).toEqual([]);
+      release();
+      await flush();
+      expect(calls.includes('seedPlan')).toBe(true);
+      reconciler.stop();
+      const second = await firstCheck({ valid: false, ready: () => ready });
+      second.reconciler.stop();
+      jest.advanceTimersByTime(6_000);
+      await flush();
+      expect(second.calls).toEqual([]);
+    } finally { jest.useRealTimers(); }
+  });
+  describe('a failed full pass', () => {
+    // A pass that fails (the primary or the store refused a call) leaves the watermark invalid. The hourly check
+    // (`INVALID_RETRY_MS`) is too slow for a failure that is usually a one-off, so the next full pass comes sooner.
+    async function failing() {
+      const dir = tmp();
+      const seedPlans: number[] = [];
+      const rpc = (async (method: string) => {
+        if (method === 'state') return { valid: false, through: null, invalidated_reason: 'not_reconciled' };
+        seedPlans.push(Date.now());
+        throw Object.assign(new Error('the store refused'), { code: 'test_refused' });
+      }) as never;
+      const reconciler = new Reconciler({ dir, rpc, reads: { pauseMs: 0, read: async () => { throw new Error('no reads'); }, close: async () => undefined } });
+      reconciler.startNightly();
+      return { seedPlans, reconciler, dir };
+    }
+    const settle = async () => { for (let i = 0; i < 200; i++) await Promise.resolve(); };
+    const advance = async (ms: number) => { jest.advanceTimersByTime(ms); await settle(); };
+
+    test('is tried again after a minute, then after two, four and eight, and never less often than every 15 minutes', async () => {
+      jest.useFakeTimers();
+      try {
+        const { seedPlans, reconciler } = await failing();
+        // The first check at five seconds runs a full pass (the watermark is invalid) and it fails: that is attempt 1.
+        await advance(6_000);
+        expect(seedPlans.length).toBe(1);
+        for (const [attempt, delayMs] of [[2, 60_000], [3, 120_000], [4, 240_000], [5, 480_000], [6, 900_000], [7, 900_000]] as const) {
+          await advance(delayMs - 2_000); // the test clock is 1 s past the end of the last attempt, so this stops 1 s before the retry
+          expect({ attempt, tooSoon: seedPlans.length }).toEqual({ attempt, tooSoon: attempt - 1 });
+          await advance(2_000);
+          expect({ attempt, tried: seedPlans.length }).toEqual({ attempt, tried: attempt });
+        }
+        reconciler.stop();
+      } finally { jest.useRealTimers(); }
+    });
+
+    test('is not tried again once the reconciler is stopped', async () => {
+      jest.useFakeTimers();
+      try {
+        const { seedPlans, reconciler } = await failing();
+        await advance(6_000);
+        expect(seedPlans.length).toBe(1);
+        reconciler.stop();
+        await advance(30 * 60_000);
+        expect(seedPlans.length).toBe(1);
+      } finally { jest.useRealTimers(); }
+    });
+  });
+
+  // Which full passes are tried again: decided from the pass's outcome (retry eligibility), through the real reconciler
+  // with a store and a primary that answer for a pass with no relations.
+  describe('which full passes are tried again', () => {
+    type Mode = { allocator?: 'throws'; probe?: 'throws'; watermark?: 'valid' | 'invalid' | 'throws' };
+    async function walking(mode: Mode, opts: { startNightly?: boolean } = {}) {
+      const dir = tmp();
+      const starts: number[] = [];
+      const m: Mode = { ...mode };
+      const rpc = (async (method: string) => {
+        if (method === 'state') return { valid: false, through: null, invalidated_reason: 'not_reconciled', continuity: null };
+        if (method === 'seedPlan') { starts.push(Date.now()); return { relations: [], carried: [], not_copied: [], gap_columns: [] }; }
+        if (method === 'allocatorCheck') { if (m.allocator === 'throws') throw Object.assign(new Error('x'), { code: 'allocator_down' }); return []; }
+        if (method === 'watermark') {
+          if (m.watermark === 'throws') throw Object.assign(new Error('timed out'), { code: 'rpc_timeout' });
+          return { valid: m.watermark !== 'invalid', through: null, invalidated_reason: m.watermark === 'invalid' ? 'relation_dirty' : null };
+        }
+        return null;
+      }) as never;
+      const reads = {
+        pauseMs: 0, close: async () => undefined,
+        // The primary has no tables, and its probe query fails when asked to.
+        read: async (fn: (tx: unknown, query: unknown) => Promise<unknown>) => fn({ executeRaw: async () => { if (m.probe === 'throws') throw new Error('primary down'); return [{ n: '0' }]; } }, async () => []),
+      } as never;
+      const reconciler = new Reconciler({ dir, rpc, reads });
+      if (opts.startNightly !== false) reconciler.startNightly();
+      return { starts, reconciler, mode: m, dir };
+    }
+    const settle = async () => { for (let i = 0; i < 200; i++) await Promise.resolve(); };
+    const advance = async (ms: number) => { jest.advanceTimersByTime(ms); await settle(); };
+    const cases: Array<[string, Mode, boolean]> = [
+      ['an allocator check that fails', { allocator: 'throws' }, true],
+      ['a probe that fails', { probe: 'throws' }, true],
+      ['a restore the child acknowledged as invalid', { watermark: 'invalid' }, true],
+      ['a restore that timed out', { watermark: 'throws' }, true],
+      ['a pass that ended clean and restored the watermark', {}, false],
+    ];
+    for (const [what, mode, retried] of cases) {
+      test(`${what} ${retried ? 'is tried again after a minute' : 'is not tried again'}`, async () => {
+        jest.useFakeTimers();
+        try {
+          const { starts, reconciler } = await walking(mode);
+          await advance(6_000);
+          expect(starts.length).toBe(1);
+          await advance(58_000); // 64 s: the pass ended at 5 s, its retry is due at 65 s
+          expect(starts.length).toBe(1);
+          await advance(2_000);
+          expect(starts.length).toBe(retried ? 2 : 1);
+          if (!retried) { await advance(14 * 60_000); expect(starts.length).toBe(1); }
+          reconciler.stop();
+        } finally { jest.useRealTimers(); }
+      });
+    }
+
+    test('a pass that then ends clean ends the run: the delay starts again at a minute, not where the doubling had reached', async () => {
+      jest.useFakeTimers();
+      try {
+        const { starts, reconciler, mode } = await walking({ allocator: 'throws' });
+        await advance(6_000); // attempt 1 fails at 5 s; attempt 2 at 65 s fails; attempt 3 at 185 s will be clean
+        await advance(60_000);
+        expect(starts.length).toBe(2);
+        mode.allocator = undefined;
+        await advance(120_000);
+        expect(starts.length).toBe(3);
+        await advance(30 * 60_000); // clean: nothing more is scheduled
+        expect(starts.length).toBe(3);
+        // A later failure (the nightly full pass, 24 h on) starts over at one minute, not at four.
+        mode.allocator = 'throws';
+        await advance(24 * 3_600_000);
+        const before = starts.length;
+        expect(before).toBeGreaterThan(3);
+        await advance(59_000);
+        expect(starts.length).toBe(before);
+        await advance(2_000 + 14 * 60_000); // the 15-minute tick can also start one: count only that a retry follows within the minute
+        expect(starts.length).toBeGreaterThan(before);
+        reconciler.stop();
+      } finally { jest.useRealTimers(); }
+    });
+
+    test('a full pass started by anyone else takes the pending retry over: the old timer does not start another pass, and a new one is set from the new pass\'s own outcome', async () => {
+      jest.useFakeTimers();
+      try {
+        const { starts, reconciler } = await walking({ allocator: 'throws' });
+        await advance(6_000); // attempt 1 failed at 5 s; its retry was due at 65 s
+        expect(starts.length).toBe(1);
+        const manual = await reconciler.run('full', undefined, { resume: false }); // at 6 s: fails too, so the next delay is two minutes
+        expect(manual.error).toContain('allocator_check');
+        expect(starts.length).toBe(2);
+        await advance(94_000); // 100 s: past the old retry time, short of the new one (6 s + 120 s)
+        expect(starts.length).toBe(2);
+        await advance(27_000); // 127 s
+        expect(starts.length).toBe(3);
+        reconciler.stop();
+      } finally { jest.useRealTimers(); }
+    });
+
+    test('stop() while a retry is pending cancels it, and a reconciler that never started its timers sets none', async () => {
+      jest.useFakeTimers();
+      try {
+        const { starts, reconciler } = await walking({ allocator: 'throws' });
+        await advance(6_000);
+        expect(starts.length).toBe(1);
+        reconciler.stop();
+        await advance(30 * 60_000);
+        expect(starts.length).toBe(1);
+        const oneShot = await walking({ allocator: 'throws' }, { startNightly: false });
+        const pass = await oneShot.reconciler.run('full');
+        expect(pass.error).toContain('allocator_check:allocator_down');
+        await advance(30 * 60_000);
+        expect(oneShot.starts.length).toBe(1);
+      } finally { jest.useRealTimers(); }
+    });
+  });
+
+  // Which full passes get a retry is one rule (`retryEligible`). It is read as a table, through a namespace import so this file
+  // still loads on a tree that does not export it.
+  describe('the retry eligibility rule', () => {
+    const eligible = (kind: 'full' | 'dirty', error: string | undefined, restored: string): boolean =>
+      (reconcileModule as unknown as { retryEligible: (rec: unknown, restored: string) => boolean }).retryEligible({ kind, error }, restored);
+    const table: Array<[string, 'full' | 'dirty', string | undefined, string, boolean]> = [
+      ['a clean full pass whose restore was acknowledged valid', 'full', undefined, 'valid', false],
+      ['a full pass whose restore the child acknowledged as invalid', 'full', undefined, 'invalid', true],
+      ['a full pass whose restore call failed', 'full', undefined, 'failed', true],
+      ['a full pass that was invalidated while it ran, so its restore was not asked for', 'full', undefined, 'invalidated', true],
+      ['a full pass whose restore was not asked for, with no other reason', 'full', undefined, 'skipped', false],
+      ['a full pass with a failed repair', 'full', 'page_not_found: x', 'skipped', true],
+      ['a full pass with a failed allocator check', 'full', 'allocator_check:down', 'valid', true],
+      ['a full pass with a failed probe', 'full', 'probe:failed', 'valid', true],
+      ['a full pass stopped by a close', 'full', 'stopped', 'skipped', false],
+      ['a full pass stopped by a close, whatever the restore', 'full', 'stopped', 'failed', false],
+      ['a dirty pass that failed', 'dirty', 'page_not_found: x', 'skipped', false],
+      ['a dirty pass whose restore the child refused', 'dirty', undefined, 'invalid', false],
+    ];
+    for (const [what, kind, error, restored, expected] of table) {
+      test(`${what} is ${expected ? '' : 'not '}tried again`, () => { expect(eligible(kind, error, restored)).toBe(expected); });
+    }
+  });
+
+  // Full passes that overlap: one queued behind another (the 15-minute tick, a first check, a retry) is a successor, and it
+  // takes the retry over. A retry that the earlier pass sets after the successor was queued must not outlive it.
+  describe('a full pass queued behind another', () => {
+    type Step = { gate?: Promise<void>; fail?: boolean };
+    async function scripted(steps: Step[]) {
+      const dir = tmp();
+      const starts: number[] = [];
+      const rpc = (async (method: string) => {
+        if (method === 'state') return { valid: false, through: null, invalidated_reason: 'not_reconciled', continuity: null };
+        if (method === 'seedPlan') {
+          const step = steps[starts.length] ?? {};
+          starts.push(Date.now());
+          if (step.gate) await step.gate;
+          if (step.fail) throw Object.assign(new Error('the store refused'), { code: 'test_refused' });
+          return { relations: [], carried: [], not_copied: [], gap_columns: [] };
+        }
+        if (method === 'watermark') return { valid: true, through: null, invalidated_reason: null };
+        return method === 'allocatorCheck' ? [] : null;
+      }) as never;
+      const reads = { pauseMs: 0, close: async () => undefined, read: async (fn: (tx: unknown, query: unknown) => Promise<unknown>) => fn({ executeRaw: async () => [{ n: '0' }] }, async () => []) } as never;
+      const reconciler = new Reconciler({ dir, rpc, reads });
+      reconciler.startNightly();
+      return { starts, reconciler };
+    }
+    const settle = async () => { for (let i = 0; i < 200; i++) await Promise.resolve(); };
+    const advance = async (ms: number) => { jest.advanceTimersByTime(ms); await settle(); };
+    const gate = () => { let open!: () => void; const wait = new Promise<void>((resolve) => { open = resolve; }); return { wait, open }; };
+
+    // The first full pass is slow (held at its start). The 15-minute tick finds no full pass on record and queues a second.
+    // The first then fails, and the second ends clean: the first's failure must not leave a retry behind.
+    test('a successor that ends clean leaves no retry behind from the pass it waited for', async () => {
+      jest.useFakeTimers();
+      try {
+        const first = gate();
+        const { starts, reconciler } = await scripted([{ gate: first.wait, fail: true }, {}]);
+        await advance(6_000);
+        expect(starts.length).toBe(1);
+        await advance(15 * 60_000); // the tick queues the second pass behind the first
+        expect(starts.length).toBe(1);
+        first.open();
+        await settle();
+        expect(starts.length).toBe(2); // the second ran and restored the watermark
+        await advance(2 * 60_000); // past the first pass's would-be retry
+        expect(starts.length).toBe(2);
+        reconciler.stop();
+      } finally { jest.useRealTimers(); }
+    });
+
+    // The same, but the successor is still running when the stale retry would fire: it must not queue a third pass behind it.
+    test('a successor still running past the failed pass\'s retry deadline has no third pass queued behind it', async () => {
+      jest.useFakeTimers();
+      try {
+        const first = gate();
+        const second = gate();
+        const { starts, reconciler } = await scripted([{ gate: first.wait, fail: true }, { gate: second.wait }, {}]);
+        await advance(6_000);
+        await advance(15 * 60_000);
+        first.open();
+        await settle();
+        expect(starts.length).toBe(2); // the second is running, held
+        await advance(2 * 60_000); // the stale retry's moment passes while the second runs
+        second.open();
+        await settle();
+        await advance(2 * 60_000);
+        expect(starts.length).toBe(2); // nothing ran after the second ended clean
+        reconciler.stop();
+      } finally { jest.useRealTimers(); }
+    });
+
+    // A pass queued over a pending retry takes it over, and while it is held the old deadline passes with nothing started.
+    test('a full pass held over a pending retry takes it over: the old deadline passes and no second pass starts', async () => {
+      jest.useFakeTimers();
+      try {
+        const held = gate();
+        const { starts, reconciler } = await scripted([{ fail: true }, { gate: held.wait, fail: true }, {}]);
+        await advance(6_000); // fails at 5 s: its retry is due at 65 s
+        expect(starts.length).toBe(1);
+        const manual = reconciler.run('full', undefined, { resume: false }); // queued at 6 s, held at its start
+        await settle();
+        expect(starts.length).toBe(2);
+        await advance(10 * 60_000); // far past 65 s
+        expect(starts.length).toBe(2);
+        held.open();
+        expect((await manual).error).toContain('test_refused'); // the second failure in a row: its own retry is two minutes on, nothing is left over from before
+        await advance(118_000);
+        expect(starts.length).toBe(2);
+        await advance(3_000);
+        expect(starts.length).toBe(3);
+        reconciler.stop();
+      } finally { jest.useRealTimers(); }
+    });
+  });
+
+  // Readiness asks for three consecutive clean full passes. A pass whose coverage restore was refused restored nothing, so it
+  // is not a clean pass, and the retries that follow it must not make it look like one.
+  describe('the clean streak after refused restores', () => {
+    const settle = async () => { for (let i = 0; i < 300; i++) await Promise.resolve(); };
+    function refusing(answers: Array<'invalid' | 'valid'>) {
+      const dir = tmp();
+      const starts: number[] = [];
+      const rpc = (async (method: string) => {
+        if (method === 'state') return { valid: false, through: null, invalidated_reason: 'not_reconciled', continuity: null };
+        if (method === 'seedPlan') { starts.push(Date.now()); return { relations: [], carried: [], not_copied: [], gap_columns: [] }; }
+        if (method === 'watermark') { const a = answers[starts.length - 1]!; return { valid: a === 'valid', through: null, invalidated_reason: a === 'valid' ? null : 'relation_dirty' }; }
+        return method === 'allocatorCheck' ? [] : null;
+      }) as never;
+      const reads = { pauseMs: 0, close: async () => undefined, read: async (fn: (tx: unknown, query: unknown) => Promise<unknown>) => fn({ executeRaw: async () => [{ n: '0' }] }, async () => []) } as never;
+      const reconciler = new Reconciler({ dir, rpc, reads });
+      reconciler.startNightly();
+      return { dir, starts, reconciler };
+    }
+    const reconcile = (dir: string) => buildFollowStatus(dir, null).reconcile;
+
+    test('two refused restores and one good retry, through the real timers, leave one clean full pass and not three', async () => {
+      jest.useFakeTimers();
+      try {
+        const { dir, starts, reconciler } = refusing(['invalid', 'invalid', 'valid']);
+        const t0 = Date.now();
+        for (let second = 0; second < 600 && starts.length < 3; second++) { jest.advanceTimersByTime(1_000); await settle(); }
+        await settle();
+        expect(starts.length).toBe(3);
+        expect(Math.round((Date.now() - t0) / 1_000)).toBe(185); // the first check at 5 s, retries a minute and two minutes on
+        expect(reconcile(dir).consecutive_clean_full_passes).toBe(1);
+        reconciler.stop();
+      } finally { jest.useRealTimers(); }
+    });
+
+    test('a pass whose restore was refused shows reconcile state error and no clean pass; the next good one shows ok and one', async () => {
+      jest.useFakeTimers();
+      try {
+        const { dir, starts, reconciler } = refusing(['invalid', 'valid']);
+        jest.advanceTimersByTime(6_000);
+        await settle();
+        expect(starts.length).toBe(1);
+        expect(reconcile(dir)).toMatchObject({ state: 'error', consecutive_clean_full_passes: 0 });
+        jest.advanceTimersByTime(60_000);
+        await settle();
+        expect(starts.length).toBe(2);
+        expect(reconcile(dir)).toMatchObject({ state: 'ok', consecutive_clean_full_passes: 1 });
+        reconciler.stop();
+      } finally { jest.useRealTimers(); }
+    });
+  });
+
+  // A retry's delay starts again at a minute after a clean pass: exactly a minute, so a delay that kept doubling would fail.
+  describe('the retry delay after a clean pass', () => {
+    test('is a minute again, not where the doubling had reached', async () => {
+      jest.useFakeTimers();
+      try {
+        const dir = tmp();
+        const starts: number[] = [];
+        let refuse = true;
+        const rpc = (async (method: string) => {
+          if (method === 'state') return { valid: false, through: null, invalidated_reason: 'not_reconciled', continuity: null };
+          if (method === 'seedPlan') { starts.push(Date.now()); if (refuse) throw Object.assign(new Error('refused'), { code: 'test_refused' }); return { relations: [], carried: [], not_copied: [], gap_columns: [] }; }
+          if (method === 'watermark') return { valid: true, through: null, invalidated_reason: null };
+          return method === 'allocatorCheck' ? [] : null;
+        }) as never;
+        const reads = { pauseMs: 0, close: async () => undefined, read: async (fn: (tx: unknown, query: unknown) => Promise<unknown>) => fn({ executeRaw: async () => [{ n: '0' }] }, async () => []) } as never;
+        const reconciler = new Reconciler({ dir, rpc, reads });
+        reconciler.startNightly();
+        const settle = async () => { for (let i = 0; i < 200; i++) await Promise.resolve(); };
+        const advance = async (ms: number) => { jest.advanceTimersByTime(ms); await settle(); };
+        await advance(6_000); // fails at 5 s; again at 65 s (delay 2 min), again at 185 s (delay 4 min)
+        await advance(60_000 + 120_000);
+        expect(starts.length).toBe(3);
+        refuse = false;
+        await advance(240_000); // the fourth is clean: the run of failures ends
+        expect(starts.length).toBe(4);
+        refuse = true;
+        const failed = await reconciler.run('full'); // a fresh failure, 1 s past the clean pass: the delay is a minute, not 8
+        expect(failed.error).toContain('test_refused');
+        expect(starts.length).toBe(5);
+        await advance(59_000);
+        expect(starts.length).toBe(5);
+        await advance(2_000);
+        expect(starts.length).toBe(6);
+        reconciler.stop();
+      } finally { jest.useRealTimers(); }
+    });
+  });
+});
+
+describe('reconciler exit step (drainDirty)', () => {
+  const noReads = { pauseMs: 0, read: async () => { throw new Error('no reads'); }, close: async () => undefined };
+  const passesOf = (dir: string): Array<Record<string, unknown>> => {
+    try { return readFileSync(join(dir, 'reconcile', 'passes.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; }
+  };
+
+  test('with nothing dirty it calls nothing, writes nothing and returns at once', async () => {
+    const calls: string[] = [];
+    const dir = tmp();
+    const reconciler = new Reconciler({ dir, rpc: (async (m: string) => { calls.push(m); return {}; }) as never, reads: noReads });
+    const t0 = Date.now();
+    expect(await reconciler.drainDirty(5_000)).toEqual({ relations: [], capped: false });
+    expect(Date.now() - t0).toBeLessThan(100);
+    expect(calls).toEqual([]);
+    expect(passesOf(dir)).toEqual([]);
+    reconciler.stop();
+  });
+
+  test('a relation marked dirty is passed for now, not after the debounce, and the debounce does not run it again', async () => {
+    jest.useFakeTimers();
+    try {
+      const calls: Array<[string, unknown]> = [];
+      const rpc = (async (method: string, args: unknown) => {
+        calls.push([method, args]);
+        if (method === 'state') return { valid: false, through: null, invalidated_reason: 'follower_session_start' };
+        throw Object.assign(new Error('stop here'), { code: 'stopped' });
+      }) as never;
+      const reconciler = new Reconciler({ dir: tmp(), rpc, reads: noReads });
+      reconciler.markDirty('links');
+      expect(await reconciler.drainDirty(5_000)).toEqual({ relations: ['links'], capped: false });
+      expect(calls.map(([m]) => m)).toEqual(['state', 'seedPlan']);
+      jest.advanceTimersByTime(10_000);
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+      expect(calls.map(([m]) => m)).toEqual(['state', 'seedPlan']); // the cleared debounce never fires a second pass
+      expect(calls.some(([m]) => m === 'watermark')).toBe(false); // a failed pass restores nothing
+      reconciler.stop();
+    } finally { jest.useRealTimers(); }
+  });
+
+  test('at the cap the relations stay dirty: no coverage restore, an exit_cap record names them, the reconciler is stopped', async () => {
+    const calls: string[] = [];
+    const dir = tmp();
+    const rpc = ((method: string) => {
+      calls.push(method);
+      if (method === 'state') return Promise.resolve({ valid: false, through: null, invalidated_reason: 'follower_session_start' });
+      return new Promise(() => undefined); // seedPlan never answers: the pass outlives the cap
+    }) as never;
+    const reconciler = new Reconciler({ dir, rpc, reads: noReads });
+    reconciler.markDirty('pages');
+    reconciler.markDirty('tags');
+    const t0 = Date.now();
+    expect(await reconciler.drainDirty(50)).toEqual({ relations: ['pages', 'tags'], capped: true });
+    const took = Date.now() - t0;
+    expect(took).toBeGreaterThanOrEqual(45);
+    expect(took).toBeLessThan(1_000);
+    expect(calls).not.toContain('watermark');
+    const [rec, ...rest] = passesOf(dir);
+    expect(rest).toEqual([]);
+    expect(rec).toMatchObject({ kind: 'dirty', error: 'exit_cap', unreconciled: ['pages', 'tags'], repaired_rows: 0 });
+    // Stopped: a later exit step or mark runs nothing.
+    reconciler.markDirty('links');
+    expect(await reconciler.drainDirty(5_000)).toEqual({ relations: ['links'], capped: false });
+    expect(calls).toEqual(['state', 'seedPlan']);
+  });
+});
+
+describe('probe record', () => {
+  test('passes when both sides agree and fails with the mismatch count', () => {
+    const sql = PROBE_CORPUS.map((): [string, string] => ['a', 'b']);
+    const same = PROBE_CORPUS.map(() => ({ fingerprint: 'a', fingerprint_v1: 'b' }));
+    const meta = { server_version: '17.0', collation: 'C' };
+    expect(probeRecord(sql, same, meta, new Date(0))).toMatchObject({ state: 'pass', mismatches: 0, server_version: '17.0' });
+    expect(probeRecord(sql, [{ fingerprint: 'z', fingerprint_v1: 'b' }, ...same.slice(1)], meta, new Date(0))).toMatchObject({ state: 'fail', mismatches: 1 });
+  });
+});
+
+describe('fingerprint probe v2: per-code-point answers', () => {
+  const ref = { lower: [[65, 97], [0x130, 0x69]] as Array<[number, number]>, space: [32, 0x85] };
+  const same: CharRow[] = [{ cp: 65, l: 97, n: 1, sp: false }, { cp: 0x130, l: 0x69, n: 1, sp: false }, { cp: 32, l: 32, n: 1, sp: true }, { cp: 0x85, l: 0x85, n: 1, sp: true }];
+  const record = (meta: Parameters<typeof probeRecord>[2]) => probeRecord(
+    PROBE_CORPUS.map((): [string, string] => ['a', 'b']), PROBE_CORPUS.map(() => ({ fingerprint: 'a', fingerprint_v1: 'b' })), meta, new Date(0));
+
+  test('a host that answers like PGLite has no differing code points', () => {
+    expect(differingCodePoints(same, ref)).toEqual([]);
+  });
+
+  test('names a changed lower() answer, a missing one, a multi-character one, the sigma rule and both space differences', () => {
+    const rows = same.filter((r) => r.cp !== 0x85).map((r) => (r.cp === 65 ? { ...r, l: 98 } : r)); // U+0085 gone from the class
+    expect(differingCodePoints(rows, ref)).toEqual([65, 0x85]);
+    expect(differingCodePoints(same.slice(1), ref)).toEqual([65]); // the host does not lower A at all
+    expect(differingCodePoints([...same, { cp: 0x130, l: 0x69, n: 2, sp: false }], ref)).toEqual([0x130]); // ICU: two code points
+    expect(differingCodePoints([...same, { cp: 0x3a3, l: 0, n: -1, sp: false }], ref)).toEqual([0x3a3]); // word-final sigma
+    expect(differingCodePoints([...same, { cp: 0x1680, l: 0x1680, n: 1, sp: true }], ref)).toEqual([0x1680]); // extra space (glibc)
+  });
+
+  test('a stored fact holding a differing code point fails the probe; without one the probe passes and names the code points', () => {
+    const meta = { differing_code_points: ['U+1680'], differing_code_points_total: 1 };
+    expect(record({ ...meta, facts_with_differing_code_points: 1 })).toMatchObject({ state: 'fail', facts_with_differing_code_points: 1 });
+    expect(record({ ...meta, facts_with_differing_code_points: 0 })).toMatchObject({ state: 'pass', differing_code_points: ['U+1680'], differing_code_points_total: 1 });
+    expect(record({})).toMatchObject({ state: 'pass', differing_code_points: [], differing_code_points_total: 0 });
+  });
+
+  test('purge tombstones fail the probe while code points differ: they keep only a hash, so a purged claim could be saved again', () => {
+    const meta = { differing_code_points: ['U+1680'], differing_code_points_total: 1, facts_with_differing_code_points: 0 };
+    expect(record({ ...meta, fact_purges_unverifiable: 3 })).toMatchObject({ state: 'fail', fact_purges_unverifiable: 3 });
+    expect(record({ ...meta, fact_purges_unverifiable: 0 })).toMatchObject({ state: 'pass' });
+    // No differing code point: every claim hashes alike, so tombstones are checkable and do not matter.
+    expect(record({ fact_purges_unverifiable: 3 })).toMatchObject({ state: 'pass' });
+  });
+
+  test('a corpus row that differs with no differing code point to explain it still fails', () => {
+    expect(record({ corpus_mismatches: 2, corpus_mismatch_rows: ['seeded 0001'] })).toMatchObject({ state: 'fail', corpus_mismatches: 2 });
+    expect(record({ corpus_mismatches: 2, differing_code_points_total: 3, facts_with_differing_code_points: 0 })).toMatchObject({ state: 'pass' });
+  });
+});
+
+describe('follow status', () => {
+  const NOW = new Date('2026-01-02T00:00:00.000Z');
+  function withFile(dir: string, over: Record<string, unknown>) {
+    writeSeedRecord(dir, SEED);
+    const file = {
+      version: 1, epoch_id: 'seed-1', epoch_started_at: SEED.finished_at, updated_at: NOW.toISOString(), applied_rows: 3, queue_depth: 0, lag_ms: 0, last_seq: 1,
+      watermark: { valid: true, through: NOW.toISOString(), invalidated_reason: null }, lag: { epoch: [], hours: {} },
+      fingerprints: { checked_rows: 0, mismatches: 0 }, probe: NOT_RUN_PROBE,
+      allocators: { verified: false, checked_at: null }, ...over,
+    };
+    writeFileSync(join(dir, 'follower.json'), JSON.stringify(file));
+  }
+
+  test('the 24 hour p99 counts every hour in full, whatever the length of its histogram', () => {
+    const dir = tmp();
+    const hour = Math.floor(NOW.getTime() / 3_600_000);
+    const slow: number[] = [];
+    slow[lagBucket(1000)] = 100;
+    const fast = [5]; // the current hour has only the first bucket
+    for (const hours of [{ [hour - 3]: slow, [hour]: fast }, { [hour]: fast, [hour - 3]: slow }]) {
+      withFile(dir, { lag: { epoch: [], hours } });
+      expect(buildFollowStatus(dir, STATE, NOW).follower.lag_ms_p99_24h).toBe(1024);
+    }
+  });
+
+  test('each follower state word', () => {
+    const none = tmp();
+    expect(buildFollowStatus(none, STATE, NOW).follower.state).toBe('not_seeded');
+    const dir = tmp();
+    writeSeedRecord(dir, SEED);
+    expect(buildFollowStatus(dir, STATE, NOW).follower).toMatchObject({ state: 'stopped', lag_ms: null });
+    withFile(dir, {});
+    expect(buildFollowStatus(dir, STATE, NOW).follower.state).toBe('following');
+    expect(buildFollowStatus(dir, { ...STATE, enabled: false }, NOW).follower.state).toBe('stopped');
+    expect(buildFollowStatus(dir, STATE, new Date(NOW.getTime() + 61_000)).follower.state).toBe('stopped');
+    withFile(dir, { queue_depth: 2 });
+    expect(buildFollowStatus(dir, STATE, NOW).follower.state).toBe('behind');
+    withFile(dir, { lag_ms: 40 });
+    expect(buildFollowStatus(dir, STATE, NOW).follower.state).toBe('behind');
+    withFile(dir, { watermark: { valid: false, through: null, invalidated_reason: 'seq_gap' }, queue_depth: 2 });
+    expect(buildFollowStatus(dir, STATE, NOW).follower.state).toBe('invalid');
+    withFile(dir, { epoch_id: 'another-seed', seed_id: 'another-seed' });
+    expect(buildFollowStatus(dir, STATE, NOW).follower.applied_rows).toBe(0);
+  });
+
+  test('a pass is recorded once: a second record with the same pass id is not appended, so it cannot count as another clean pass', () => {
+    const dir = tmp();
+    withFile(dir, {});
+    const at = '2026-01-01T01:00:00.000Z';
+    const rec = { id: 'pass-once', kind: 'full' as const, started_at: at, finished_at: at, repaired_rows: 0, repaired_by_relation: {}, follower_misses: 0 };
+    appendPass(dir, rec);
+    appendPass(dir, { ...rec, finished_at: '2026-01-01T02:00:00.000Z' });
+    appendPass(dir, rec);
+    expect(readFileSync(join(dir, 'reconcile', 'passes.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1);
+    expect(buildFollowStatus(dir, STATE, NOW).reconcile).toMatchObject({ consecutive_clean_full_passes: 1, last_clean_full_pass_at: at });
+  });
+
+  test('reconcile fields: state, trailing clean full passes, the newest clean full pass, next full pass due', () => {
+    const dir = tmp();
+    withFile(dir, {});
+    expect(buildFollowStatus(dir, STATE, NOW).reconcile).toEqual({ state: 'never_run', last_pass: null, consecutive_clean_full_passes: 0, last_clean_full_pass_at: null, next_full_pass_due: null });
+    const pass = (kind: 'full' | 'dirty', repaired: number, at: string, error?: string) => appendPass(dir, {
+      id: `p-${at}`, kind, started_at: at, finished_at: at, repaired_rows: repaired, repaired_by_relation: repaired ? { pages: repaired } : {}, follower_misses: repaired, ...(error ? { error } : {}),
+    });
+    pass('full', 1, '2026-01-01T01:00:00.000Z');
+    pass('full', 0, '2026-01-01T02:00:00.000Z');
+    pass('dirty', 4, '2026-01-01T03:00:00.000Z');
+    pass('full', 0, '2026-01-01T04:00:00.000Z');
+    const s = buildFollowStatus(dir, STATE, NOW).reconcile;
+    expect(s).toMatchObject({ state: 'ok', consecutive_clean_full_passes: 2, next_full_pass_due: '2026-01-02T04:00:00.000Z' });
+    // The finish time of the newest full pass, because it is clean; the dirty pass after a full one does not change it.
+    expect(s.last_clean_full_pass_at).toBe('2026-01-01T04:00:00.000Z');
+    pass('dirty', 0, '2026-01-01T04:30:00.000Z');
+    expect(buildFollowStatus(dir, STATE, NOW).reconcile.last_clean_full_pass_at).toBe('2026-01-01T04:00:00.000Z');
+    expect(s.last_pass).toMatchObject({ kind: 'full', repaired_rows: 0 });
+    pass('full', 0, '2026-01-01T05:00:00.000Z', 'allocator_check:x');
+    // A newest full pass that errored (or repaired rows) is not clean: no clean time, even though an older one was clean.
+    expect(buildFollowStatus(dir, STATE, NOW).reconcile).toMatchObject({ state: 'error', consecutive_clean_full_passes: 0, last_clean_full_pass_at: null });
+    pass('full', 2, '2026-01-01T06:00:00.000Z');
+    expect(buildFollowStatus(dir, STATE, NOW).reconcile).toMatchObject({ state: 'repaired', consecutive_clean_full_passes: 0, last_clean_full_pass_at: null });
+  });
+});
+
+describe('status --json', () => {
+  test('carries every final field, with honest empty values before anything ran', async () => {
+    const home = tmp();
+    const out: string[] = [];
+    await withEnv({ GBRAIN_HOME: home }, async () => {
+      const config = { engine: 'pglite' as const, database_path: join(home, 'brain.pglite') };
+      const dir = shadowDirFor(shadowBrainKey(config)!);
+      mkdirSync(dir, { recursive: true });
+      writeShadowState(dir, STATE);
+      writeSeedRecord(dir, SEED);
+      expect(await runEngineShadow(['status', '--json'], { config: () => config, out: (l) => out.push(l) })).toBe(0);
+    });
+    const json = JSON.parse(out.join('\n')) as FollowStatus & Record<string, unknown>;
+    expect(Object.keys(json)).toEqual(expect.arrayContaining([
+      'schema_version', 'brain', 'enabled', 'state', 'directory', 'totals', 'by_op', 'serving', 'child_shed', 'children', 'recent_faults',
+      'epoch_id', 'epoch_started_at', 'follower', 'reconcile', 'write_comparisons', 'fingerprints', 'seed', 'allocators', 'primary_refreshes',
+    ]));
+    expect(json.epoch_id).toBeNull(); // the epoch is the evidence epoch a child opens, not the seed
+    expect(json.epoch_started_at).toBeNull();
+    expect(json.seed).toMatchObject({ seed_id: 'seed-1' });
+    expect(json.follower).toEqual({
+      state: 'stopped', action: null, lag_ms: null, lag_ms_p99_24h: null, lag_ms_p99_epoch: null, queue_depth: 0, applied_rows: 0,
+      coverage_watermark: { valid: false, through: null, invalidated_reason: 'not_started' },
+    });
+    expect(json.reconcile.state).toBe('never_run');
+    expect(json.write_comparisons).toEqual({ state: 'capability_missing', sample_rate: 0.05, comparable: 0, unexplained_difference: 0, uncomparable: 0, capability_missing: 0 });
+    expect(json.fingerprints).toEqual({ checked_rows: 0, mismatches: 0, relation_level_fact_writes: 0, probe: {
+      state: 'not_run', checked_at: null, server_version: null, collation: null, mismatches: 0, ctype: null, locale_provider: null, locale: null,
+      differing_code_points: [], differing_code_points_total: 0, corpus_mismatches: 0, corpus_mismatch_rows: [], facts_with_differing_code_points: 0,
+    } });
+    expect((json as { seed: unknown }).seed).toEqual({ seed_id: 'seed-1', finished_at: SEED.finished_at, unseeded_gap_rows_total: 0, storage: null });
+    expect(json.allocators).toEqual({ verified: false, checked_at: null });
+    expect(json.primary_refreshes).toEqual({ nonterminal_rows: null, checked_at: null });
+  });
+});
+
+/**
+ * The S5a reading rules, pinned as a function so a consumer of `status --json` cannot read the fields loosely:
+ * a missing field or a capability_missing write comparison is not ready, the follower must be caught up with a valid
+ * watermark, no unseeded gap rows may remain, and the fingerprint probe must have run and passed.
+ */
+function shadowReadiness(s: Partial<FollowStatus>): 'ready' | 'not_ready' | 'follower_behind' | 'fingerprint_semantics_differ' {
+  if (!s.follower || !s.write_comparisons || !s.fingerprints || !s.seed || !s.reconcile || !s.allocators || !s.primary_refreshes) return 'not_ready';
+  if (s.write_comparisons.state === 'capability_missing') return 'not_ready';
+  const f = s.follower;
+  if ((f.lag_ms ?? 1) > 0 || f.queue_depth > 0 || !f.coverage_watermark.valid) return 'follower_behind';
+  if ((s.seed.unseeded_gap_rows_total ?? 1) > 0) return 'not_ready';
+  if ((s.primary_refreshes.nonterminal_rows ?? 1) > 0) return 'not_ready'; // drain refreshes first; unknown counts as open
+  if (s.fingerprints.probe.state === 'fail') return 'fingerprint_semantics_differ';
+  if (s.fingerprints.probe.state === 'not_run') return 'not_ready';
+  return 'ready';
+}
+
+describe('shadowReadiness (the S5a reading rules)', () => {
+  const good = (): FollowStatus => ({
+    epoch_id: 'e', epoch_started_at: 't',
+    follower: { state: 'following', action: null, lag_ms: 0, lag_ms_p99_24h: 4, lag_ms_p99_epoch: 4, queue_depth: 0, applied_rows: 1, coverage_watermark: { valid: true, through: 't', invalidated_reason: null } },
+    reconcile: { state: 'ok', last_pass: null, consecutive_clean_full_passes: 1, last_clean_full_pass_at: 't', next_full_pass_due: null },
+    write_comparisons: { state: 'capability_missing', sample_rate: 1, comparable: 0, unexplained_difference: 0, uncomparable: 0, capability_missing: 0 },
+    fingerprints: { checked_rows: 1, mismatches: 0, probe: { ...NOT_RUN_PROBE, state: 'pass', checked_at: 't', server_version: '17', collation: 'C' } },
+    seed: { seed_id: 'e', finished_at: 't', unseeded_gap_rows_total: 0 }, allocators: { verified: true, checked_at: 't' },
+    primary_refreshes: { nonterminal_rows: 0, checked_at: 't' },
+  });
+  test('each rule', () => {
+    expect(shadowReadiness(good())).toBe('not_ready'); // the write-comparison half is not built
+    const ready = (s: FollowStatus) => { (s.write_comparisons as { state: string }).state = 'ok'; return s; };
+    expect(shadowReadiness(ready(good()))).toBe('ready');
+    expect(shadowReadiness({ ...ready(good()), seed: undefined })).toBe('not_ready');
+    const behind = ready(good()); behind.follower.lag_ms = 5;
+    expect(shadowReadiness(behind)).toBe('follower_behind');
+    const invalid = ready(good()); invalid.follower.coverage_watermark.valid = false;
+    expect(shadowReadiness(invalid)).toBe('follower_behind');
+    const gap = ready(good()); gap.seed.unseeded_gap_rows_total = 2;
+    expect(shadowReadiness(gap)).toBe('not_ready');
+    const fail = ready(good()); fail.fingerprints.probe.state = 'fail';
+    expect(shadowReadiness(fail)).toBe('fingerprint_semantics_differ');
+    const notRun = ready(good()); notRun.fingerprints.probe.state = 'not_run';
+    expect(shadowReadiness(notRun)).toBe('not_ready');
+    const refreshing = ready(good()); refreshing.primary_refreshes.nonterminal_rows = 1;
+    expect(shadowReadiness(refreshing)).toBe('not_ready');
+    const unknown = ready(good()); unknown.primary_refreshes.nonterminal_rows = null;
+    expect(shadowReadiness(unknown)).toBe('not_ready');
+  });
+});
+
+class FakeChild extends EventEmitter {
+  stdin = Object.assign(new PassThrough(), { unref() {} });
+  stdout = Object.assign(new PassThrough(), { unref() {} });
+  pid = 1;
+  unref() {}
+  kill() { return true; }
+}
+
+describe('supervisor request channel', () => {
+  function harness() {
+    const children: FakeChild[] = [];
+    const dir = tmp();
+    const sup = new ShadowSupervisor({ dir, argv: ['g'], spawn: (() => { const c = new FakeChild(); children.push(c); return c; }) as never, recordFault: () => {}, stillEnabled: () => true });
+    return { sup, children };
+  }
+  test('a resp resolves its call, an error resp carries the code, and a large resp line is not dropped', async () => {
+    const { sup, children } = harness();
+    const ok = sup.request<{ n: number }>('m', { a: 1 });
+    const sent = JSON.parse(String(children[0]!.stdin.read()));
+    expect(sent).toMatchObject({ t: 'rpc', id: 1, method: 'm', args: { a: 1 } });
+    children[0]!.stdout.write(JSON.stringify({ t: 'resp', id: 1, ok: true, value: { n: 1, pad: 'x'.repeat(200_000) } }) + '\n');
+    expect((await ok).n).toBe(1);
+    const bad = sup.request('m');
+    children[0]!.stdout.write(JSON.stringify({ t: 'resp', id: 2, ok: false, error: { code: 'not_owner', message: 'no' } }) + '\n');
+    await expect(bad).rejects.toMatchObject({ code: 'not_owner' });
+  });
+  test('pending calls reject when the child exits, and a call with no child rejects', async () => {
+    const { sup, children } = harness();
+    const pending = sup.request('m');
+    children[0]!.emit('exit', 1, null);
+    await expect(pending).rejects.toThrow('child_unavailable');
+    sup.stop();
+    await expect(sup.request('m')).rejects.toThrow('child_unavailable');
+  });
+});
+
+describe('shadow read source', () => {
+  test('a failed first connection disconnects what it half opened, and a closed source never connects again', async () => {
+    const { PostgresEngine } = await import('../src/core/postgres-engine.ts');
+    const connect = spyOn(PostgresEngine.prototype, 'connect').mockRejectedValue(new Error('refused'));
+    const disconnect = spyOn(PostgresEngine.prototype, 'disconnect').mockResolvedValue(undefined);
+    try {
+      const reads = openReadSource({ capabilities: new Set(['postgres_admin']), connectedDatabaseUrl: 'postgresql://x@127.0.0.1:1/none' } as never, { pauseMs: 0 });
+      await expect(reads.read(async () => 1)).rejects.toThrow('refused');
+      expect(disconnect).toHaveBeenCalledTimes(1);
+      await expect(reads.read(async () => 1)).rejects.toThrow('refused'); // not stuck on the failed attempt
+      expect(connect).toHaveBeenCalledTimes(2);
+      await reads.close();
+      await expect(reads.read(async () => 1)).rejects.toThrow(/closed/);
+      expect(connect).toHaveBeenCalledTimes(2);
+    } finally { connect.mockRestore(); disconnect.mockRestore(); }
+  });
+});
+
+describe('the follower\'s two write counts', () => {
+  const follower = () => new ShadowFollower({ reads: { pauseMs: 0, read: async () => { throw new Error('no reads'); }, close: async () => {} } as never, send: () => true, rpc: async () => { throw new Error('no child'); } });
+  const batch = (seq: number, items: Invalidation[]) => ({ seq, committed_at: 0, items });
+  const rows = (relation: string): Invalidation => ({ kind: 'rows', relation, selector: { id: '1' }, before_keys: null });
+
+  test('`published` counts every batch (the stable rerun and the mirror read it); `pageLinkWrites` counts only a batch that can change a row a write comparison reads, so the process\'s own bookkeeping never moves it', async () => {
+    const f = follower();
+    f.publish(batch(1, [rows('persistence_effects'), { kind: 'relation', relation: 'persistence_requests', reason: 'raw_sql' }])); // journal rows
+    f.publish(batch(2, [rows('link_transitions'), rows('config'), { kind: 'relation', relation: 'memory_proposals', reason: 'raw_sql' }]));
+    expect([f.published, f.pageLinkWrites]).toEqual([2, 0]);
+    f.publish(batch(3, [rows('pages')]));
+    f.publish(batch(4, [rows('persistence_effects'), rows('links')]));
+    f.publish(batch(5, [{ kind: 'relation', relation: 'pages', reason: 'raw_sql' }]));
+    f.publish(batch(6, [{ kind: 'relation', relation: 'links', reason: 'raw_sql' }]));
+    f.publish(batch(7, [{ kind: 'invalid', reason: 'unmapped_write:somethingNew' }])); // a write nothing can describe may have changed them: it counts
+    expect([f.published, f.pageLinkWrites]).toEqual([7, 5]);
+    await f.settle();
+  });
+
+  test('`inFlight` is true from a publish until everything published was read and sent, so a read sampled meanwhile is marked behind', async () => {
+    const f = follower();
+    expect(f.inFlight()).toBe(false);
+    f.publish(batch(1, [rows('pages')]));
+    expect(f.inFlight()).toBe(true);
+    await f.settle();
+    expect(f.inFlight()).toBe(false);
+  });
+
+  test('`inFlight` ignores a batch naming only relations outside the seed plan, so a read sampled across a lock or lease write is not marked behind (outside-voice p14 finding 4, fix-check p13 finding 11)', async () => {
+    const planned = new ShadowFollower({ reads: { pauseMs: 0, read: async () => { throw new Error('no reads'); }, close: async () => {} } as never, send: () => true,
+      rpc: async () => ({ relations: [{ relation: 'pages' }], carried: [], not_copied: [], gap_columns: [] }) as never });
+    planned.publish(batch(1, [{ kind: 'relation', relation: 'gbrain_cycle_locks', reason: 'raw_sql' }]));
+    expect(planned.inFlight()).toBe(true); // the plan is not read yet: every batch counts
+    await planned.settle();
+    planned.publish(batch(2, [{ kind: 'relation', relation: 'gbrain_cycle_locks', reason: 'raw_sql' }, rows('minion_jobs')]));
+    expect(planned.inFlight()).toBe(false); // master: true, so a real mismatch read now was booked stale
+    await planned.settle();
+    planned.publish(batch(3, [rows('minion_jobs')]));
+    planned.publish(batch(4, [{ kind: 'relation', relation: 'pages', reason: 'raw_sql' }]));
+    expect(planned.inFlight()).toBe(true); // a followed relation behind an unfollowed one still counts
+    await planned.settle();
+    planned.publish(batch(5, [{ kind: 'invalid', reason: 'unmapped_write:somethingNew' }]));
+    expect(planned.inFlight()).toBe(true);
+    await planned.settle();
+    expect(planned.inFlight()).toBe(false);
+  });
+
+  test('a batch whose only unmapped writes are journal members that write nothing a comparison reads (the protocol declaration, the counter lock, an effect\'s locks and completion) does not move `pageLinkWrites`; any other unmapped write, or a page or link row beside them, still does', async () => {
+    const f = follower();
+    const unmapped = (member: string): Invalidation => ({ kind: 'invalid', reason: `unmapped_write:${member}` });
+    f.publish(batch(1, [unmapped('declarePersistence')])); // the effect worker looking for its next effect and finding none
+    f.publish(batch(2, [unmapped('declarePersistence'), unmapped('lockPersistenceCounters'), { kind: 'relation', relation: 'persistence_requests', reason: 'raw_sql' }, { kind: 'relation', relation: 'persistence_counters', reason: 'raw_sql' }])); // a receipt true-up
+    f.publish(batch(3, [unmapped('setEffectTransactionLimits'), unmapped('lockEffectGuard'), unmapped('lockEffectClaimRow'), unmapped('completeEffectRow'), rows('persistence_effects')])); // an effect that skipped
+    expect([f.published, f.pageLinkWrites]).toEqual([3, 0]); // master: 3, so a link write sampled across any of them was marked moved
+    f.publish(batch(4, [unmapped('declarePersistence'), unmapped('lockEffectGuard'), rows('links'), unmapped('completeEffectRow')])); // the links effect's own transaction
+    f.publish(batch(5, [unmapped('declarePersistence'), unmapped('upsertWriteGateReceipt')])); // an unmapped write the sampler does not judge bookkeeping rides along
+    f.publish(batch(6, [unmapped('takePageEmbeddingLease')]));
+    f.publish(batch(7, [unmapped('declarePersistence'), { kind: 'invalid', reason: 'unparsable:error' }]));
+    expect([f.published, f.pageLinkWrites]).toEqual([7, 4]);
+    await f.settle();
+  });
+
+  test('after `close()` both publish rules hold: a bookkeeping-only batch does not move `pageLinkWrites` but is still booked lost (no seed plan read, so every write counts), and a page row moves both', async () => {
+    const lost: string[] = [];
+    const f = new ShadowFollower({ reads: { pauseMs: 0, read: async () => { throw new Error('no reads'); }, close: async () => {} } as never, send: () => true, rpc: async () => { throw new Error('no child'); }, onLost: (reason: string) => lost.push(reason) } as never);
+    f.close();
+    f.publish(batch(1, [{ kind: 'invalid', reason: 'unmapped_write:declarePersistence' }]));
+    expect([f.published, f.pageLinkWrites]).toEqual([1, 0]);
+    expect(lost).toEqual(['published_after_close']); // no plan read yet, so the closed follower cannot tell it is not followed
+    f.publish(batch(2, [rows('pages')]));
+    expect([f.published, f.pageLinkWrites]).toEqual([2, 1]);
+    expect(lost).toEqual(['published_after_close', 'published_after_close']);
+  });
+});
+
+/**
+ * A transaction the follower takes relation-level has no row apply, so before this its delay never reached the lag
+ * histogram and criterion 1 read only the row applies. Each relation-level write now adds one sample, from its commit to
+ * the pass that settles its relation; a fact write taken that way is counted, because no fingerprint checks its rows.
+ */
+describe('relation-level writes in the readiness evidence', () => {
+  test('each relation-level write adds a lag sample from its commit to the pass that settles it, and only then', async () => {
+    const dir = tmp();
+    writeSeedRecord(dir, SEED);
+    let clock = 1_000;
+    const { child } = childOn(dir, {}, true, () => clock);
+    child.handle(rpc(1, 'watermark', { valid: true, since: 1_500 })); // the session start
+    clock = 2_000;
+    child.handle({ t: 'watermark', valid: false, reason: 'relation_dirty', relation: 'pages', committed_at: 1_900 });
+    child.handle({ t: 'watermark', valid: false, reason: 'relation_dirty', relation: 'pages', committed_at: 1_950 });
+    await child.close();
+    expect(readFollowerFile(dir)!.lag.epoch.reduce((a, b) => a + (b ?? 0), 0)).toBe(0); // not settled yet
+    clock = 92_000;
+    child.handle(rpc(2, 'watermark', { valid: true, since: 2_500, relations: ['pages'] }));
+    await child.close();
+    const file = readFollowerFile(dir)!;
+    expect(file.lag.epoch[lagBucket(90_100)]).toBe(2); // both, from the earlier commit
+    expect(lagP99(file.lag.epoch)!).toBeGreaterThanOrEqual(60_000);
+  });
+
+  test('a fact write taken relation-level is counted, and the status carries the count', async () => {
+    const dir = tmp();
+    writeSeedRecord(dir, SEED);
+    const { child } = childOn(dir);
+    child.handle({ t: 'watermark', valid: false, reason: 'relation_dirty', relation: 'facts', committed_at: 1 });
+    child.handle({ t: 'watermark', valid: false, reason: 'relation_dirty', relation: 'pages', committed_at: 1 });
+    await child.close();
+    expect(readFollowerFile(dir)!.fingerprints).toMatchObject({ checked_rows: 0, relation_level_fact_writes: 1 });
+    expect(buildFollowStatus(dir, STATE).fingerprints).toMatchObject({ checked_rows: 0, relation_level_fact_writes: 1 });
+  });
+
+  test('the follower sends a relation-level item with its commit time', async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const plan = { relations: [{ relation: 'pages', key: ['id'] }], carried: [], not_copied: [], gap_columns: [] };
+    const f = new ShadowFollower({ reads: { pauseMs: 0, read: async () => { throw new Error('no reads'); }, close: async () => {} } as never, send: (l) => { sent.push(JSON.parse(l)); return true; }, rpc: async () => plan as never });
+    f.publish({ seq: 1, committed_at: 4_242, items: [{ kind: 'relation', relation: 'pages', reason: 'pre_read_busy' }] });
+    await f.settle();
+    expect(sent.find((l) => l.t === 'watermark')).toEqual({ t: 'watermark', valid: false, reason: 'relation_dirty', relation: 'pages', committed_at: 4_242 });
+  });
+});

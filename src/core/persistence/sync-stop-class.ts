@@ -13,6 +13,46 @@ import { sha256 } from './digest.ts';
 import { readSyncFile } from './sync-discovery.ts';
 import { VERSION } from '../../version.ts';
 import { pinnedWorktreeConflict } from './sync-page-fault.ts';
+import { LockStolenError } from '../db-lock.ts';
+import { OperationError } from '../ops/contract.ts';
+import { isWriteCapacityWait } from './admission-retry.ts';
+import { isRetryableConnError, isStatementTimeoutError } from '../retry-matcher.ts';
+
+/**
+ * A stop a managed sync run records no failure for, so the next pass resumes it: `lease_lost` when the pass lost its drain
+ * lease (a lapse or a takeover); `transient` for a refresh fence, write back-pressure (#6278), a lost database connection or
+ * a statement timeout (#6340), or a permission refusal. #7614: the pass ends its row `resumable` with this stop reason, so
+ * only a process that died leaves an open row (status and doctor read an open row with no live holder as killed). A pass
+ * that lost its lease writes that row unfenced, guarded by the row's lease token alone: a pass that pinned since keeps its row.
+ * A permission refusal is the exception (`resumableRowStop`): it repeats on every pass until an operator acts, so its row
+ * stays open and reads `pass_interrupted`, then `pass_abandoned`, instead of a resumable pass a plain sync would retry forever.
+ */
+export function unrecordedStop(error: unknown): 'lease_lost' | 'transient' | null {
+  if (error instanceof LockStolenError) return 'lease_lost';
+  const code = error instanceof OperationError ? error.code : null;
+  return (code !== null && ['permission_denied', 'worktree_refreshing', 'refresh_recovery_required'].includes(code)) || isWriteCapacityWait(error)
+    || isRetryableConnError(error) || isStatementTimeoutError(error) ? 'transient' : null;
+}
+
+/**
+ * GST-2869: the abort reason `gbrain sync` gives the run it owns when it takes SIGTERM or SIGHUP during a managed pass. The pass
+ * ends its row `resumable` / `terminated` and the drain stops `terminated`; a deadline or SIGINT keeps `timeout` / `deadline`.
+ */
+export class SyncTerminated extends Error {
+  // Named AbortError: a check that throws the signal's reason itself (`throwIfAborted`) must still read as the caller's abort.
+  constructor(readonly signal: NodeJS.Signals) { super(`sync stopped by ${signal}`); this.name = 'AbortError'; }
+}
+
+/**
+ * The stop reason a caller's abort records on the pass row, whether the pass caught it or a batch returned `timeout` for it:
+ * the first abort's reason wins (AbortSignal.any keeps it).
+ */
+export const abortStop = (signal?: AbortSignal): 'terminated' | 'timeout' => signal?.reason instanceof SyncTerminated ? 'terminated' : 'timeout';
+
+/** The stop reason a pass row ends `resumable` with: `unrecordedStop` less a permission refusal. */
+export function resumableRowStop(error: unknown): 'lease_lost' | 'transient' | null {
+  return error instanceof OperationError && error.code === 'permission_denied' ? null : unrecordedStop(error);
+}
 
 /**
  * #6712 (#6565): how the run treats a receipt that did not commit, from the terminal classifier: `transport` (a dropped

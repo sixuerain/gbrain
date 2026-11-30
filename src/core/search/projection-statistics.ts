@@ -1,6 +1,7 @@
 import type { BrainEngine } from '../engine.ts';
 import { analyzeDeferred, lockTableForAnalyze } from '../analyze-lock.ts';
 import { beginFullAnalyze, maybeRefreshPlannerStats, plannerAutoAnalyzeEnabled } from '../planner-stats.ts';
+import { lacksRawSql } from '../engine-capabilities.ts';
 
 export const PROJECTION_STATISTICS_NAME = 'pages_text_projection_current_stats';
 
@@ -12,25 +13,36 @@ ANALYZE pages(text_projection_revision, knowledge_revision);
 
 type ProjectionStatisticsState = 'collected' | 'undefined' | 'uninspectable' | 'uncollected';
 
-async function readProjectionStatistics(engine: Pick<BrainEngine, 'executeRaw'>): Promise<ProjectionStatisticsState> {
-  const rows = await engine.executeRaw<{
-    expression: string;
-    correct_table: boolean;
-    sampled_rows: number;
-    can_inspect: boolean;
-    collected: boolean;
-  }>(`SELECT pg_get_expr(e.stxexprs, e.stxrelid) AS expression,
+interface ProjectionStatisticsRow {
+  expression: string | null;
+  correct_table: boolean | null;
+  sampled_rows: number | null;
+  can_inspect: boolean | null;
+  collected: boolean | null;
+}
+
+/**
+ * The projection statistics' definition and collection state; `$${n}` binds PROJECTION_STATISTICS_NAME. can_inspect
+ * mirrors pg_stats_ext_exprs, which shows expression statistics only to the table owner's roles outside row security.
+ */
+const projectionStatisticsSql = (n: number) => `SELECT pg_get_expr(e.stxexprs, e.stxrelid) AS expression,
        e.stxrelid = 'pages'::regclass AS correct_table,
        p.reltuples AS sampled_rows,
-       has_table_privilege(p.oid, 'SELECT') AND NOT row_security_active(p.oid) AS can_inspect,
+       has_table_privilege(p.oid, 'SELECT') AND pg_has_role(p.relowner, 'USAGE') AND NOT row_security_active(p.oid) AS can_inspect,
        x.null_frac IS NOT NULL AS collected
      FROM pg_class p JOIN pg_statistic_ext e ON e.stxnamespace = p.relnamespace
      LEFT JOIN pg_stats_ext_exprs x
        ON x.statistics_schemaname = (SELECT nspname FROM pg_namespace WHERE oid = e.stxnamespace)
        AND x.statistics_name = e.stxname
        AND x.expr = pg_get_expr(e.stxexprs, e.stxrelid)
-     WHERE p.oid = 'pages'::regclass AND e.stxname = $1`, [PROJECTION_STATISTICS_NAME]);
-  const state = rows[0];
+     WHERE p.oid = 'pages'::regclass AND e.stxname = $${n}`;
+
+export async function readProjectionStatistics(engine: Pick<BrainEngine, 'executeRaw'>): Promise<ProjectionStatisticsState> {
+  const rows = await engine.executeRaw<ProjectionStatisticsRow>(projectionStatisticsSql(1), [PROJECTION_STATISTICS_NAME]);
+  return projectionStatisticsState(rows[0]);
+}
+
+function projectionStatisticsState(state: ProjectionStatisticsRow | undefined): ProjectionStatisticsState {
   if (!state || !state.correct_table || state.expression !== '(text_projection_revision = knowledge_revision)') return 'undefined';
   if (!state.can_inspect) return 'uninspectable';
   if (Number(state.sampled_rows) < 0 || (Number(state.sampled_rows) > 0 && !state.collected)) return 'uncollected';
@@ -178,6 +190,15 @@ const MISSING_SEARCH_STATISTICS_SQL = `SELECT r.tablename || '.' || r.attname AS
  ORDER BY r.position`;
 
 /**
+ * The three reads behind `missingSearchStatistics` in one statement (#7147: each is a round trip, and the search guard
+ * runs it on every cold CLI search): the missing columns in order, pages' sampled rows, and the projection statistics'
+ * state ($3), which only counts when pages holds SEARCH_STATISTICS_MIN_ROWS rows.
+ */
+const SEARCH_STATISTICS_STATE_SQL = `SELECT ARRAY(${MISSING_SEARCH_STATISTICS_SQL}) AS missing,
+       (SELECT reltuples::float8 FROM pg_class WHERE oid = 'pages'::regclass) AS pages_rows, projection.*
+  FROM (SELECT 1) AS one LEFT JOIN LATERAL (${projectionStatisticsSql(3)} LIMIT 1) AS projection ON true`;
+
+/**
  * Postgres: the planner statistics search needs that are absent, as `table.column` (plus PROJECTION_STATISTICS_NAME
  * when the projection statistics are not collected on such a table). Empty when every one exists, the tables hold fewer
  * than SEARCH_STATISTICS_MIN_ROWS sampled rows, or this role
@@ -189,15 +210,16 @@ const MISSING_SEARCH_STATISTICS_SQL = `SELECT r.tablename || '.' || r.attname AS
 export async function missingSearchStatistics(engine: Pick<BrainEngine, 'executeRaw' | 'kind'>): Promise<string[]> {
   if (engine.kind !== 'postgres') return [];
   const pairs = Object.entries(SEARCH_STATISTICS_COLUMNS).flatMap(([table, columns]) => columns.map(column => [table, column] as const));
-  const rows = await engine.executeRaw<{ col: string }>(MISSING_SEARCH_STATISTICS_SQL, [pairs.map(p => p[0]), pairs.map(p => p[1])]);
-  const missing = rows.map(row => row.col);
-  const [pages] = await engine.executeRaw<{ reltuples: number }>(`SELECT reltuples::float8 AS reltuples FROM pg_class WHERE oid = 'pages'::regclass`);
-  if (Number(pages?.reltuples ?? -1) >= SEARCH_STATISTICS_MIN_ROWS && await readProjectionStatistics(engine) === 'uncollected') missing.push(PROJECTION_STATISTICS_NAME);
+  const [state] = await engine.executeRaw<ProjectionStatisticsRow & { missing: string[] | null; pages_rows: number | null }>(
+    SEARCH_STATISTICS_STATE_SQL, [pairs.map(p => p[0]), pairs.map(p => p[1]), PROJECTION_STATISTICS_NAME]);
+  const missing = [...(state?.missing ?? [])];
+  if (Number(state?.pages_rows ?? -1) >= SEARCH_STATISTICS_MIN_ROWS && projectionStatisticsState(state) === 'uncollected') missing.push(PROJECTION_STATISTICS_NAME);
   return missing;
 }
 
 /** Whether this role may ANALYZE pages (owner or superuser), as the refresh requires. */
 export async function canAnalyzePages(engine: Pick<BrainEngine, 'executeRaw'>): Promise<boolean> {
+  if (lacksRawSql(engine)) return false;
   const [role] = await engine.executeRaw<{ can_analyze: boolean }>(
     `SELECT pg_has_role(current_user, p.relowner, 'USAGE') OR r.rolsuper AS can_analyze
      FROM pg_class p CROSS JOIN pg_roles r
@@ -211,22 +233,26 @@ export async function canAnalyzePages(engine: Pick<BrainEngine, 'executeRaw'>): 
  * with rows, the statistics this refresh collects exist, and the pass changed fewer than 50 + 10% of the sampled
  * pages (autovacuum's analyze threshold, as the projection-recovery debt in page-state/projections.ts). Such a pass
  * barely moves them, and the refresh cost ~650 ms per one-page sync at 50k pages on Postgres and a full ANALYZE of
- * every table on PGLite.
+ * every table on PGLite. Projection statistics this role cannot inspect are no evidence of staleness, so such a pass
+ * leaves them to the owner and autovacuum.
  */
 async function statisticsStillCurrent(engine: BrainEngine, changedPages: number): Promise<boolean> {
   if (!Number.isFinite(changedPages)) return false;
   // PGLite has no autovacuum, and its full ANALYZE is what covers the tables outside the planner-stats deltas: a brain
   // under 500 pages (where it is cheap), or a table holding rows it never sampled or grown more than 10% (+8 pages)
-  // past the size it last sampled, refreshes.
+  // past the size it last sampled, refreshes. planner_stats_deltas is the accounting of those deltas: every write pass
+  // grows it, so counting it ran a full ANALYZE (~0.8 s at 10k pages, holding PGLite's one thread) after every sync.
   const [state] = await engine.executeRaw<{ reltuples: number; columns: boolean }>(
     `SELECT c.reltuples::float8 AS reltuples,
             $1::text = 'postgres' OR NOT EXISTS (SELECT 1 FROM pg_class t WHERE t.relnamespace = c.relnamespace AND t.relkind = 'r' AND pg_relation_size(t.oid) > 0
+              AND t.relname <> 'planner_stats_deltas'
               AND (t.reltuples < 0 OR pg_relation_size(t.oid) / current_setting('block_size')::int > t.relpages * 1.1 + 8)) AS columns
        FROM pg_class c WHERE c.oid = 'pages'::regclass`, [engine.kind]);
   const rows = Number(state?.reltuples ?? -1);
   if (!state?.columns || rows <= (engine.kind === 'pglite' ? 500 : 0) || changedPages >= 50 + 0.1 * rows) return false;
   if ((await missingSearchStatistics(engine)).length > 0) return false;
-  return verifyProjectionStatistics(engine).then(() => true, () => false);
+  const projection = await readProjectionStatistics(engine).catch(() => null);
+  return projection === 'collected' || projection === 'uninspectable';
 }
 
 /**
@@ -266,6 +292,8 @@ export function guardSearchStatistics(engine: BrainEngine & { registerBeforeDisc
  * mark stale.
  */
 export async function refreshProjectionStatistics(engine: BrainEngine, changedPages = Infinity): Promise<boolean> {
+  // An engine without raw SQL (Rust, D18) has no query planner, so there is nothing to analyze.
+  if (lacksRawSql(engine)) return true;
   try {
     if (await statisticsStillCurrent(engine, changedPages)) {
       await maybeRefreshPlannerStats(engine, 'import', { throttle: false });

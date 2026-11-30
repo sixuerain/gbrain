@@ -156,9 +156,10 @@ describe('request_tools catalog (no args)', () => {
     // #4098: the generic queue ops (get/list/progress/cancel) are
     // agentCallable with an owner-client fence, so the honest agent-lane
     // catalog includes them alongside the submit_agent/get_agent_job pair.
+    // GST-3824 L1: capabilities is agentCallable so any token can ask what it can call.
     expect(names).toEqual([
-      'cancel_job', 'get_agent_job', 'get_job', 'get_job_progress',
-      'list_jobs', 'request_tools', 'submit_agent',
+      'cancel_job', 'capabilities', 'get_agent_job', 'get_job', 'get_job_progress',
+      'list_jobs', 'request_tools', 'submit_agent', 'wait_job',
     ]);
   });
 
@@ -198,6 +199,18 @@ describe('request_tools {tools: [...]} descriptor fetch (D5)', () => {
     expect(body.tools[0].inputSchema.properties.slug).toBeDefined();
     const raw = res.content[0].text;
     expect(raw).not.toContain('no_such_tool_xyz');
+  });
+
+  test('a starter ceiling still returns every parameter the starter tool list omits (GBRA-156)', async () => {
+    const res = await dispatchToolCall(engine, 'request_tools', { tools: ['get_page', 'capture', 'query'] }, {
+      ...HTTP, surfaceCeiling: 'starter',
+    });
+    const body = parsed(res);
+    const byName = new Map(body.tools.map((t: { name: string; inputSchema: { properties: Record<string, unknown> } }) => [t.name, t.inputSchema.properties]));
+    for (const name of ['get_page', 'capture', 'query']) {
+      const op = operations.find(o => o.name === name)!;
+      expect(Object.keys(byName.get(name) as Record<string, unknown>).sort(), name).toEqual(Object.keys(op.params).sort());
+    }
   });
 });
 
@@ -260,6 +273,31 @@ describe('D1: request_tools with an empty or unknown-only list returns the catal
 });
 
 describe('request_tools {surface} persist branch', () => {
+  test('GST-3791: the HTTP notifier runs after the persist; a failed send keeps the surface and drops the sent claim', async () => {
+    await seedClient('cl-notify-ok');
+    let calls = 0;
+    const ok = parsed(await dispatchToolCall(engine, 'request_tools', { surface: 'starter' }, {
+      ...HTTP, surfaceCeiling: 'full', auth: authFor('cl-notify-ok', ['read']), notifyToolListChanged: async () => { calls++; },
+    }));
+    expect(ok).toEqual({ persisted: true, surface: 'starter', note: 'tools/list_changed was sent; re-issue tools/list to see the new catalog' });
+    expect(calls).toBe(1);
+
+    await seedClient('cl-notify-fail');
+    const failed = parsed(await dispatchToolCall(engine, 'request_tools', { surface: 'starter' }, {
+      ...HTTP, surfaceCeiling: 'full', auth: authFor('cl-notify-fail', ['read']), notifyToolListChanged: () => Promise.reject(new Error('stream closed')),
+    }));
+    expect(failed).toEqual({ persisted: true, surface: 'starter', note: 're-issue tools/list to see the new catalog' });
+    const rows = await engine.executeRaw(`SELECT surface FROM oauth_clients WHERE client_id = $1`, ['cl-notify-fail']);
+    expect(rows[0].surface).toBe('starter');
+
+    let dry = 0;
+    const preview = parsed(await dispatchToolCall(engine, 'request_tools', { surface: 'full', dry_run: true }, {
+      ...HTTP, surfaceCeiling: 'full', auth: authFor('cl-notify-ok', ['read']), notifyToolListChanged: async () => { dry++; },
+    }));
+    expect(preview.persisted).toBe(false);
+    expect(dry).toBe(0);
+  });
+
   test('happy path: persists surface + surface_set_by=self and writes the audit row', async () => {
     await seedClient('cl-persist');
     const res = await dispatchToolCall(engine, 'request_tools', { surface: 'starter' }, {
@@ -359,19 +397,19 @@ describe('request_tools {surface} persist branch', () => {
     expect(parsed(other).persisted).toBe(true);
   });
 
-  test('{surface, tools} together → invalid_params, never a persist (D5 branch exclusivity)', async () => {
+  test('{surface, tools} together → the surface persists and the descriptors come back (GBRA-449; was refused under D5)', async () => {
     await seedClient('cl-both');
     const res = await dispatchToolCall(engine, 'request_tools', { surface: 'starter', tools: ['query'] }, {
       ...HTTP, surfaceCeiling: 'full', auth: authFor('cl-both', ['read']),
     });
-    expect(res.isError).toBe(true);
+    expect(res.isError ?? false).toBe(false);
     const body = parsed(res);
-    expect(body.error).toBe('invalid_params');
-    expect(body.message).toContain('not both');
+    expect(body.surface_change).toEqual({ persisted: true, surface: 'starter', note: 're-issue tools/list to see the new catalog' });
+    expect(body.tools.map((t: { name: string }) => t.name)).toEqual(['query']);
     const rows = await engine.executeRaw(
-      `SELECT surface FROM oauth_clients WHERE client_id = $1`, ['cl-both'],
+      `SELECT surface, surface_set_by FROM oauth_clients WHERE client_id = $1`, ['cl-both'],
     );
-    expect(rows[0].surface).toBe(null);
+    expect(rows[0]).toEqual({ surface: 'starter', surface_set_by: 'self' });
   });
 
   test('RateLimiter.refund returns a token so a race-lost persist never burns budget (adversarial fix)', async () => {

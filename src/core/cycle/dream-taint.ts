@@ -8,15 +8,15 @@
  *   file is the cap its frontmatter names, else agent_written (the user's own
  *   sessions: relayed user turns are agent_written); a file under the meeting
  *   transcripts directory is third-party speech, external_untrusted.
- * - The dream summary page indexes the pages it lists.
+ * - The dream summary page: its tier is the least trusted page it counts or lists; its input edges are the pages it
+ *   lists (#10662), at most the summary's link sample, never every page a pass re-collected.
  * - Patterns: each pass's outputs take the least trusted reflection submitted
  *   in that pass (patterns.ts partitions external reflections into their own pass).
  */
 import { resolve, sep } from 'node:path';
 import type { BrainEngine } from '../engine.ts';
 import { parseMarkdown } from '../markdown.ts';
-import { readStoredBody } from '../facts/file-body-guard.ts';
-import { declareDerivation, deriveTrust, derivedMaintenanceTransaction, derivedWriteTrust, frontmatterTaint, type DerivationDeclaration } from '../trust/taint.ts';
+import { declareDerivation, deriveTrust, derivedWriteTrust, frontmatterTaint, readTaintInputs, type DerivationDeclaration } from '../trust/taint.ts';
 import type { TaintInput, TrustTier, WriteTrust } from '../trust/tier.ts';
 import { CONVERSATION_PAGE_URI_PREFIX } from './transcript-discovery.ts';
 
@@ -62,26 +62,15 @@ export async function withTranscriptTaint<R extends { raw_source?: string }>(eng
   return out;
 }
 
-/** The dream summary page's derivation: the output pages it indexes. */
-export async function summaryDerivation(engine: BrainEngine, sourceId: string, slugs: string[]): Promise<Derivation & { declaration: DerivationDeclaration }> {
-  const { trust, inputs } = await deriveTrust(engine, slugs.map(slug => ({ table: 'pages' as const, sourceId, slug })), { channel: 'derive:synthesize' });
-  return { trust, inputs, declaration: declareDerivation(trust, inputs) };
-}
-
 /**
- * An unmanaged derived page write (the dream summary): putPage at the derivation's tier, lowered, with its input edges.
- * #6982: a live body it replaces with a different one is kept in page_versions first (putPage itself keeps none), and
- * `tags` (the ones its file declares) are stored as the importer stores them, so the file compares equal to the page.
+ * The dream summary page's derivation. The tier is the least trusted page it counts or lists; the input edges are the
+ * pages it lists, because a managed pass re-collects every completed child and its count can pass the derivation edge
+ * limit (#10662).
  */
-export async function putDerivedPage(engine: BrainEngine, derivation: Derivation, slug: string,
-  page: Parameters<BrainEngine['putPage']>[1], opts: { sourceId: string; tags?: readonly string[] }): Promise<void> {
-  await derivedMaintenanceTransaction(engine, derivation, async tx => {
-    const prior = await readStoredBody(tx, opts.sourceId, slug, true);
-    if (prior && (prior.compiled_truth !== page.compiled_truth || (prior.timeline ?? '') !== (page.timeline ?? ''))) await tx.createVersion(slug, { sourceId: opts.sourceId });
-    const written = await tx.putPage(slug, page, { sourceId: opts.sourceId });
-    for (const tag of opts.tags ?? []) await tx.addTag(slug, tag, { sourceId: opts.sourceId, tagSource: 'frontmatter' });
-    return { result: undefined, rows: [{ table: 'pages' as const, id: Number(written.id), sourceId: opts.sourceId }] };
-  });
+export async function summaryDerivation(engine: BrainEngine, sourceId: string, counted: string[], listed: string[]): Promise<Derivation & { declaration: DerivationDeclaration }> {
+  const ref = (slug: string) => ({ table: 'pages' as const, sourceId, slug });
+  const [{ trust }, inputs] = await Promise.all([deriveTrust(engine, [...counted, ...listed].map(ref), { channel: 'derive:synthesize' }), readTaintInputs(engine, listed.map(ref))]);
+  return { trust, inputs, declaration: declareDerivation(trust, inputs) };
 }
 
 /** One patterns pass's derivation: every reflection submitted in its prompt. */

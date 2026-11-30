@@ -37,7 +37,7 @@ import { maintenanceAttribution } from '../persistence/attribution.ts';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from '../spawn.ts';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 
 import type { BrainEngine } from '../engine.ts';
 import { operations, type Operation, type OperationContext } from '../operations.ts';
@@ -48,6 +48,7 @@ import { realpathOrResolve } from '../path-confine.ts';
 import { runMaintenanceSweep } from '../sweep.ts';
 import { detectCapabilities, renderCapabilityReport, type CapabilityReport } from '../capability.ts';
 import { loadWorkspaceAllowlist, matchesGlob, SCAN_ALLOW_FILENAME, scanFiles, type SecretFinding } from '../secret-scan.ts';
+import { scanAllowProblems } from '../git/range-secret-scan.ts';
 import {
   PUSH_DENY_GLOBS, SECRET_SCAN_REFUSAL_DOCS, verifyRemotePrivacy, readPushStatuses, summarizePushStatuses,
 } from '../workspace-push.ts';
@@ -289,12 +290,12 @@ function checkTokenSweep(ws: string): VerifyCheck {
       return { id, ok: true, warn: true, detail: 'template clone (initialized:false) — placeholder tokens are expected; render before verifying for real' };
     }
     const offenders: string[] = [];
-    for (const t of BOOTSTRAP_TEMPLATES) {
-      const p = join(ws, t.dest);
+    for (const dest of BOOTSTRAP_TEMPLATES.flatMap((t) => (t.openclawDest ? [t.dest, t.openclawDest] : [t.dest]))) {
+      const p = join(ws, dest);
       if (!existsSync(p)) continue;
       const raw = readFileSync(p, 'utf8');
       const tokens = [...raw.matchAll(TOKEN_RE)].map((m) => m[1]);
-      if (tokens.length > 0) offenders.push(`${t.dest} (${[...new Set(tokens)].join(', ')})`);
+      if (tokens.length > 0) offenders.push(`${dest} (${[...new Set(tokens)].join(', ')})`);
     }
     if (offenders.length > 0) {
       return { id, ok: false, detail: `unresolved {{TOKEN}}s in rendered files: ${offenders.join('; ')} — finish the interview and re-run render` };
@@ -362,8 +363,8 @@ function trackedWorkspaceFiles(ws: string): { files: string[]; via: 'git' | 'fal
     /* not a repo — fallback below */
   }
   const files: string[] = [];
-  for (const t of BOOTSTRAP_TEMPLATES) {
-    if (existsSync(join(ws, t.dest))) files.push(t.dest);
+  for (const dest of BOOTSTRAP_TEMPLATES.flatMap((t) => (t.openclawDest ? [t.dest, t.openclawDest] : [t.dest]))) {
+    if (existsSync(join(ws, dest))) files.push(dest);
   }
   if (existsSync(join(ws, 'state', 'interview.json'))) files.push(join('state', 'interview.json'));
   return { files, via: 'fallback' };
@@ -374,10 +375,13 @@ function checkSecretScan(ws: string): VerifyCheck {
   try {
     const { files, via } = trackedWorkspaceFiles(ws);
     const allowlist = loadWorkspaceAllowlist(ws);
+    const allowed: string[] = [];
     const findings: SecretFinding[] = scanFiles(files.map((f) => join(ws, f)), {
       allowlist,
       workspaceRoot: ws,
+      onAllowed: (hit) => allowed.push(`${relative(ws, hit.file)}:${hit.line} [${hit.pattern}] by ${hit.entry}`),
     });
+    const allowedNote = allowed.length ? `; ${allowed.length} hit(s) allowed by ${SCAN_ALLOW_FILENAME} rule lines: ${allowed.slice(0, 5).join('; ')}${allowed.length > 5 ? '; …' : ''}` : '';
     if (findings.length > 0) {
       const sample = findings.slice(0, 5).map((f) => {
         const { since } = f as SecretFinding & { since?: string };
@@ -387,10 +391,11 @@ function checkSecretScan(ws: string): VerifyCheck {
         id, ok: false,
         detail: `${findings.length} secret-scan finding(s): ${sample}${findings.length > 5 ? '; …' : ''} — ` +
           'remove a real credential first; allowlist only a reviewed false positive by appending its fingerprint to ' +
-          `${shellQuote(resolve(ws, SCAN_ALLOW_FILENAME))} (${SECRET_SCAN_REFUSAL_DOCS})`,
+          `${shellQuote(resolve(ws, SCAN_ALLOW_FILENAME))} (${SECRET_SCAN_REFUSAL_DOCS})` +
+          scanAllowProblems(allowlist).map((p) => `; ${SCAN_ALLOW_FILENAME} line ${p.entry}: ${p.problem}`).join(''),
       };
     }
-    return { id, ok: true, detail: `no secrets in ${files.length} ${via === 'git' ? 'tracked' : 'workspace'} file(s)` };
+    return { id, ok: true, detail: `no secrets in ${files.length} ${via === 'git' ? 'tracked' : 'workspace'} file(s)${allowedNote}` };
   } catch (e) {
     return { id, ok: false, detail: `secret scan failed: ${(e as Error).message}` };
   }
@@ -561,7 +566,7 @@ async function ensureDefaultVisibilityPosture(engine: BrainEngine): Promise<Veri
         ok: true,
         detail:
           `facts default visibility: world (set by bootstrap verify — was unset). ` +
-          `Governs extraction-path writes only — \`remember\` always defaults to world regardless; pass \`visibility\` per call to keep a remembered fact private. ` +
+          `Governs extraction-path writes only — \`remember\` defaults to world either way, except from a member-bound credential, whose saves stay private on its member page; pass \`visibility\` per call to keep a remembered fact private. ` +
           `Flip with \`gbrain config set ${FACTS_DEFAULT_VISIBILITY_KEY} private\` if less-trusted surfaces will read this brain.`,
       };
     }
@@ -570,7 +575,7 @@ async function ensureDefaultVisibilityPosture(engine: BrainEngine): Promise<Veri
       ok: true,
       detail:
         `facts default visibility: ${existing.trim()} (explicit operator value — untouched). ` +
-        `Governs extraction-path writes only — \`remember\` always defaults to world regardless; pass \`visibility\` per call to keep a remembered fact private. ` +
+        `Governs extraction-path writes only — \`remember\` defaults to world either way, except from a member-bound credential, whose saves stay private on its member page; pass \`visibility\` per call to keep a remembered fact private. ` +
         `Flip with \`gbrain config set ${FACTS_DEFAULT_VISIBILITY_KEY} <world|private>\`.`,
     };
   } catch (e) {
@@ -1018,6 +1023,7 @@ async function checkHooksSmoke(engine: BrainEngine, ws: string, sourceId: string
         out += s;
       },
       cwd: ws,
+      turnRule: null,
     });
     const elapsed = Date.now() - t0;
     if (code !== 0) return { id, ok: false, detail: `hook exited ${code} (must fail open with exit 0)` };

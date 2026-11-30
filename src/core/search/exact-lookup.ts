@@ -11,18 +11,26 @@
  *   title probe  — an exact (normalized) full-title equality match, read off
  *                  the ALREADY-FETCHED page-grain title arm (zero extra
  *                  queries on the hot path).
+ *   identifier   — #7163: a query that is one phone number, email, URL, long
+ *                  digit run, hex id or code reads candidate chunks through
+ *                  the full-text index in every common written form and keeps
+ *                  the pages whose chunk text really contains it
+ *                  (search/identifier-query.ts). One keyword read, only for
+ *                  identifier-shaped queries.
  *
  * Supersession-filtered: a page that a `supersedes` link marks stale is
  * NEVER top-injected by this tier (the organic pipeline still surfaces it,
  * downranked + stamped, via applySupersedeDownrank). Current canon wins the
- * identity slot.
+ * identity slot. When that supersession read fails the hits are kept (a failed
+ * check never hides a row) and the tier records `supersede_check_failed` on
+ * `opts.degraded`, so the response says currency was not verified.
  *
  * Wiring: applyExactLookupTier runs right after applyAliasHop on all three
  * hybrid return paths, gated on isLookupShapedQuery (pure, cheap). Hits
  * already in the organic set are promoted to rank-1; absent hits inject at
  * top-of-organic + epsilon (the alias-hop injection shape, page_id
  * included). Injected/promoted rows carry:
- *   - exact_lookup: 'slug' | 'title'  (autocut preserve predicate + telemetry)
+ *   - exact_lookup: 'slug' | 'title' | 'identifier'  (autocut preserve predicate + telemetry)
  *   - slug hits: alias_hit=true        (evidence → alias_hit → 'exists')
  *   - title hits: title_match_boost    (evidence → exact_title_match → 'exists')
  * so the T4 evidence/create_safety contract reads them as identity matches
@@ -34,11 +42,18 @@
 import { pageLeadSource, projectedLead } from '../page-window/bounded-lead.ts';
 import { hasReadPolicy } from './read-policy-sql.ts';
 import type { BrainEngine } from '../engine.ts';
-import type { SearchResult, PageReadPolicy } from '../types.ts';
+import type { SearchResult, PageReadPolicy, DegradedStageEntry } from '../types.ts';
+import { rethrowCapabilityRefusal } from '../engine-capability-refusal.ts';
+import { isTimeoutError, pushDegraded } from './hybrid/degraded.ts';
+import { isMissingSchemaObject } from '../utils.ts';
 import { normalizeAlias } from './alias-normalize.ts';
 import { isLookupShapedQuery } from './query-intent.ts';
 import { applySupersedeDownrank } from './hybrid.ts';
-import { isExcludedIdentity } from './alias-hop.ts';
+import { identityTypeAllowed, isExcludedIdentity } from './alias-hop.ts';
+import { identifierKeywordQuery, parseIdentifier, textContainsIdentifier } from './identifier-query.ts';
+
+/** Keyword rows read for an identifier query before the containment check. */
+export const IDENTIFIER_POOL = 30;
 
 /** Cap on tier injections per query (mirrors the alias hop's discipline). */
 export const MAX_EXACT_LOOKUP_INJECT = 3;
@@ -73,6 +88,19 @@ export interface ExactLookupOpts extends PageReadPolicy {
   excludeSlugs?: string[];
   /** Resolved prefix excludes (see IdentityTierOpts in hybrid.ts). */
   excludeSlugPrefixes?: string[];
+  /**
+   * The response's degraded list. When the supersession read that keeps a replaced page out of the identity slot
+   * fails, the tier records `supersede_check_failed` here (the same stage and reasons as the post-fusion stage).
+   */
+  degraded?: DegradedStageEntry[];
+}
+
+/** The page-read keys of the tier's options: the policy the supersession read runs under, never the tier's own filters. */
+function supersedePolicy(opts: ExactLookupOpts): PageReadPolicy | undefined {
+  if (!hasReadPolicy(opts)) return undefined;
+  const { sourceId, sourceIds, excludePrivate, requireSafeChunks, takesHoldersAllowList, minTrust, suppressFlagged } = opts;
+  return Object.fromEntries(Object.entries({ sourceId, sourceIds, excludePrivate, requireSafeChunks, takesHoldersAllowList, minTrust, suppressFlagged })
+    .filter(([, value]) => value !== undefined)) as PageReadPolicy;
 }
 
 /** Max distinct sources probed for a slug-shaped query on a federated call. */
@@ -95,14 +123,9 @@ export async function structuralExactLookup(
   const seen = new Set<string>();
   // #4480 — mirror the scored arms' shape filters so the tier can never
   // inject a page the caller explicitly filtered out.
-  const typeGate = (t: string | undefined | null): boolean => {
-    if (opts.type && t !== opts.type) return false;
-    if (opts.types && opts.types.length > 0 && (t == null || !opts.types.includes(t))) return false;
-    return true;
-  };
   const push = (r: SearchResult) => {
     if (isExcludedIdentity(r.slug, opts)) return;
-    if (!typeGate(r.type)) return;
+    if (!identityTypeAllowed(r.type, opts)) return;
     const key = `${r.source_id ?? 'default'}::${r.slug}`;
     if (seen.has(key)) return;
     seen.add(key);
@@ -157,6 +180,29 @@ export async function structuralExactLookup(
     }
   }
 
+  // #7163 identifier probe — a phone number, email, URL, long digit run, hex id
+  // or code: candidate chunks through the full-text index in every common
+  // written form, kept only when the chunk text really contains it.
+  const ident = parseIdentifier(q);
+  if (ident) {
+    try {
+      const rows = await engine.searchKeyword(identifierKeywordQuery(ident), {
+        limit: IDENTIFIER_POOL,
+        sourceId: opts.sourceId,
+        sourceIds: opts.sourceIds,
+        excludePrivate: opts.excludePrivate,
+        requireSafeChunks: opts.requireSafeChunks,
+        ...(opts.type ? { type: opts.type as SearchResult['type'] } : {}),
+        ...(opts.types?.length ? { types: opts.types as SearchResult['type'][] } : {}),
+      });
+      for (const r of rows) {
+        if (!r.keyword_relaxed && textContainsIdentifier(r.chunk_text, ident)) push({ ...r, keyword_hit: true, exact_lookup: 'identifier' });
+      }
+    } catch {
+      // fail-open: identifier probe error → no tier hit
+    }
+  }
+
   if (hits.length === 0) return [];
 
   // Supersession filter — a stale (superseded) page never wins the identity
@@ -164,9 +210,14 @@ export async function structuralExactLookup(
   // `superseded`); tier scores are assigned by the caller afterwards, so the
   // stage's score mutation on dropped rows is irrelevant.
   try {
-    await applySupersedeDownrank(hits, engine, hasReadPolicy(opts) ? opts : undefined);
-  } catch {
-    // fail-open: filter unavailable (pre-links schema) → keep hits
+    await applySupersedeDownrank(hits, engine, supersedePolicy(opts));
+  } catch (err) {
+    rethrowCapabilityRefusal(err);
+    // A brain without the links table has no supersedes edge, so keeping the hits is the true answer. Any other
+    // failure is not an answer: keep the hits (never hide a row) but say currency was not verified.
+    if (!isMissingSchemaObject(err, 'table', 'links') && opts.degraded) {
+      pushDegraded(opts.degraded, 'supersede_check_failed', isTimeoutError(err) ? 'timeout' : 'provider_error');
+    }
   }
   return hits.filter((h) => h.superseded !== true).slice(0, MAX_EXACT_LOOKUP_INJECT);
 }
@@ -176,9 +227,10 @@ export async function structuralExactLookup(
  * Mirrors applyAliasHop's contract: hits already present are promoted to the
  * top (score = current-top + epsilon) and stamped; absent hits inject with
  * the same top-of-organic + epsilon score shape. Identity rows move to the
- * front; every other row keeps its input order (never re-sorted by `score`,
- * which would discard a reranked order). Returns a NEW array; fail-open
- * returns `results` unchanged.
+ * front in the hits' own order (#7935: the first hit ends at rank 1 with the
+ * highest score); every other row keeps its input order (never re-sorted by
+ * `score`, which would discard a reranked order). Returns a NEW array;
+ * fail-open returns `results` unchanged.
  */
 export async function applyExactLookupTier(
   engine: BrainEngine,
@@ -189,7 +241,8 @@ export async function applyExactLookupTier(
   let hits: SearchResult[];
   try {
     hits = await structuralExactLookup(engine, query, opts);
-  } catch {
+  } catch (err) {
+    rethrowCapabilityRefusal(err);
     return results;
   }
   return applyExactLookupHits(results, hits);
@@ -208,7 +261,7 @@ export function applyExactLookupHits(results: SearchResult[], hits: readonly Sea
   const topScore = out.reduce((m, r) => (Number.isFinite(r.score) && r.score > m ? r.score : m), 0);
   let injectScore = topScore > 0 ? topScore : 1.0;
 
-  for (const hit of hits) {
+  for (const hit of [...hits].reverse()) {
     injectScore += 1e-6;
     const matchingIndexes: number[] = [];
     for (let i = 0; i < out.length; i++) {

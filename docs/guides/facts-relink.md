@@ -120,7 +120,12 @@ gbrain remember "<the fact>" --provenance "<source>" --entity <slug>
 Facts `gbrain extract-conversation-facts` stored without an entity belong to
 their conversation page, so plain `gbrain facts relink` never examines them.
 Link them for free, with the same rule as write-time inference (exactly one
-entity page named in full, no competing name, no model call):
+entity page named in full, no competing name, no model call). When that finds
+no one, relink also checks the pages the conversation page itself links: a
+fact that names exactly one of them, by its full title or, for a person, by
+first name, links to that page. A fact that names two of them, or another
+person who shares the first name, stays unlinked, and a project or company
+matches only by its full title:
 
 ```bash
 gbrain facts relink --conversation --dry-run          # what would link; writes nothing
@@ -138,13 +143,71 @@ so doctor `unlinked_facts` then offers a paid re-extraction of its page
 `--dry-run`, capped with `--max-cost-usd`) instead of this relink again.
 A miss the table below does not remember (`no_page`, `no_mention`,
 `withdrawn`) is tried for free again once a new page is created in the
-source, for example the missing entity page.
+source, for example the missing entity page. Any miss is tried for free again
+once its conversation page gains a link its author wrote, so linking a person
+from the page after extraction needs no paid re-extraction.
 
 Every completed extraction of a page is remembered with the page's content
 hash. While the page still has that content, doctor offers no paid
 re-extraction for it: facts still unlinked there are listed for linking by
 hand (forget each one and remember it again with `--entity`). Editing the
 page's content offers the re-extraction again.
+
+### Name tags for people and companies with no page
+
+A brain built only from conversations usually has no person or company pages.
+So that a person's facts can still be grouped (their job titles, employers and
+cities in date order), conversation extraction gives a fact a **name tag** when
+the extractor named someone in full and no page matches: the name in slug form,
+without a folder. "Alice Example", "alice-example" and "people/alice-example"
+all give the tag `alice-example`. A single word ("Alice", "travel") gives no
+tag, and the fact is stored without an entity as before. No page is created,
+lists of pages never show a tag, and a tag is per source. Only new extractions
+get tags; existing facts are not changed. A fact on a tag gets a slot (role,
+employer or city) from the same small tagging call that person pages get.
+
+When you later write a page for that person (`people/alice-example`), reads
+of the page include the tag's facts, because the tag is the page's file name.
+To move them onto the page for good, preview and then run:
+
+```bash
+gbrain facts relink --conversation --unbacked --dry-run   # what would move; writes nothing
+gbrain facts relink --conversation --unbacked             # move them
+```
+
+A tag moves to the one page its name resolves to: the exact file name in a
+people, companies, hosts, projects or concepts folder, a unique alias, or the
+same name ignoring a company suffix ("Acme Example" and `companies/acme-example-inc`
+titled "Acme Example Inc"). A page that was merged into another
+(`superseded_by`) hands its facts to that page. A world fact never moves onto
+a private page. A tag that still matches no page, or matches two, keeps its
+facts.
+
+Forgetting or purging a fact on a tag applies to that claim across the whole
+source, and a claim forgotten or purged for any person never comes back on a
+tag, so writing a page or moving a tag never brings a forgotten fact back.
+
+Two different people with the same full name in one source share one name tag
+until a page or alias tells them apart. Today their facts share nothing because
+they have no entity at all, so this only matters once both are talked about in
+the same brain, which is rare for full two-word names. When it happens, a
+history question about that name lists both people's values in one timeline,
+and a newer value of one can end the other's stint. To separate them, write a
+page for each (for example `people/alice-example` and `people/alice-example-2`
+with an alias that tells them apart), then run `gbrain facts relink
+--conversation --unbacked` to move the facts whose page resolves; facts that
+still cannot be told apart need `extract-conversation-facts --force` on the
+pages that mention them (paid; preview with `--dry-run`). A page written later
+at the same file name adopts the tag's facts on reads.
+
+Turn name tags off with `gbrain config set facts.unbacked_entity_keys false`.
+New extractions then store such facts without an entity, as before; facts
+already on a tag keep it.
+
+Neither relink attaches what the assistant or a named third party said (a
+fact saved with `attributed_to` assistant or other) to an entity page. Such a
+fact is counted as `not_user_attributed` and left where it was saved: recall
+still finds it, and doctor `unlinked_facts` does not count it.
 
 ## Why a fact was not linked
 
@@ -158,6 +221,7 @@ page's content offers the re-extraction again.
 | `model_unavailable` | no | The extraction model could not be reached. Configure it with gbrain config set facts.extraction_model <provider:model>. To skip the model tier, run gbrain facts relink --no-llm. |
 | `model_unparseable` | no | The model returned output relink could not read. Rerun; if it persists, set a different facts.extraction_model. |
 | `withdrawn` | no | This claim was explicitly forgotten for that entity, so relink will not attach it there. |
+| `not_user_attributed` | no | The fact records what the assistant or a third party said, not your own claim, so relink never attaches it to an entity page. Nothing to fix: it stays saved and recall still finds it. |
 | `page_file_missing` | no | The entity page exists in the database but its file is missing from the source tree. Restore the file or run gbrain sync, then rerun. |
 | `unfenceable` | no | The source writes through to files but has no canonical owner. Bind the source (gbrain sources writer status <source> --json, then gbrain sources writer claim <source> --path <checkout> --admin-intent writer_claim --expected-state <admin_state>), then rerun. |
 | `fence_malformed` | no | The entity page has a ## Facts fence that cannot be normalized. Preview the fence repair of that page (`repair fences --slug <entity-slug>` on the brain host; read-only, and it names the exact edit for anything it will not repair), apply it, then rerun. |

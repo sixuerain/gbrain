@@ -17,8 +17,10 @@ import type { BrainEngine } from '../engine.ts';
 import { withPageLock } from '../page-lock.ts';
 import { assertSourceFilesystemActive, hasSourceFilesystemLock, withSourceFilesystemLock } from '../minions/source-filesystem.ts';
 import { isWriteThroughDisabled, resolvePageWriteTarget } from '../write-through.ts';
-import { parseFactsFence, renderFactsTable, type ParsedFact } from '../facts-fence.ts';
+import { readOnlyCheckout } from '../persistence/mirror-read-only.ts';
+import { formatFenceDate, parseFactsFence, renderFactsTable, type ParsedFact } from '../facts-fence.ts';
 import { contentHash } from '../utils.ts';
+import { locateOutsideCode } from '../fence-scan.ts';
 import { isSegmentedPage } from '../page-body/page-shape.ts';
 import { rewriteLiveSegmentedFences } from '../page-body/segment-rewrite.ts';
 import type { BodyRegion } from '../page-body/types.ts';
@@ -68,10 +70,20 @@ const FENCE_END = '<!--- gbrain:facts:end -->';
 /**
  * A superseded row is struck like a forgotten one but carries the parser's
  * `superseded by #N` reference instead of the withdrawal marker, so the next
- * reconcile links it and it never becomes a durable withdrawal.
+ * reconcile links it and it never becomes a durable withdrawal. With `until`
+ * (supersede-interval.ts's rule as a fence date) the struck row ends there
+ * instead of today.
  */
-export function supersededFact(fact: ParsedFact, today: string, newRowNum: number | null): ParsedFact {
+export function supersededFact(fact: ParsedFact, today: string, newRowNum: number | null, until?: string): ParsedFact {
   const context = [newRowNum !== null ? `superseded by #${newRowNum}` : 'superseded', fact.context?.trim()].filter(Boolean).join(' | ');
+  if (until !== undefined) return { ...fact, active: false, validUntil: until, context };
+  const validUntil = fact.validUntil && /^\d{4}-\d{2}-\d{2}$/.test(fact.validUntil) && fact.validUntil < today ? fact.validUntil : today;
+  return { ...fact, active: false, validUntil, context };
+}
+
+/** A retired row: struck and dated like a superseded one, with the retirement reason instead of a withdrawal marker. */
+export function retiredFact(fact: ParsedFact, today: string, reason: string): ParsedFact {
+  const context = [`retired: ${reason}`, fact.context?.trim()].filter(Boolean).join(' | ');
   const validUntil = fact.validUntil && /^\d{4}-\d{2}-\d{2}$/.test(fact.validUntil) && fact.validUntil < today ? fact.validUntil : today;
   return { ...fact, active: false, validUntil, context };
 }
@@ -90,8 +102,8 @@ export function strikeFenceRow(body: string, rowNum: number, strike: (fact: Pars
   const target = parsed.facts.find(f => f.rowNum === rowNum);
   if (!target) return null;
   const updated: ParsedFact[] = parsed.facts.map(f => f.rowNum === rowNum ? strike(f) : f);
-  const begin = body.indexOf(FENCE_BEGIN);
-  const end = body.indexOf(FENCE_END, begin + 1);
+  // The splice uses the parser's own code-aware locator: a marker quoted in code (an inline span) above the fence is not it (#8059).
+  const { beginIdx: begin, endIdx: end } = locateOutsideCode(body, FENCE_BEGIN, FENCE_END);
   if (begin === -1 || end === -1) return null;
   return body.slice(0, begin) + renderFactsTable(updated) + body.slice(end + FENCE_END.length);
 }
@@ -132,15 +144,23 @@ export async function forgetFactInFence(
      * durable withdrawal is recorded, so the old claim can be remembered
      * again and no other page is invalidated.
      */
-    supersededBy?: { rowNum: number | null };
+    /** `validUntil`: where supersede-interval.ts's rule ends the row; absent (no replacement date) it ends at its own earlier end or now. */
+    supersededBy?: { rowNum: number | null; validUntil?: Date };
+    /**
+     * Retirement, not withdrawal: the source item the fact was extracted from
+     * changed or was deleted upstream. Expires and strikes the row with
+     * `retired: <reason>` in its context; no durable withdrawal is recorded, so a
+     * re-extraction of the current source may assert the claim again.
+     */
+    retired?: string;
   } = {},
 ): Promise<ForgetFactResult> {
   const reason = opts.reason ?? 'forgotten';
   const today = todayUtc();
   const supersession = opts.supersededBy;
   const strike = (fact: ParsedFact) => supersession
-    ? supersededFact(fact, today, supersession.rowNum)
-    : withdrawnFact(fact, today, reason);
+    ? supersededFact(fact, today, supersession.rowNum, supersession.validUntil && formatFenceDate(supersession.validUntil))
+    : opts.retired !== undefined ? retiredFact(fact, today, opts.retired) : withdrawnFact(fact, today, reason);
 
   const rows = await engine.executeRaw<FactDbRow>(
     `SELECT id, source_id, entity_slug, row_num, source_markdown_slug, expired_at, visibility
@@ -169,10 +189,10 @@ export async function forgetFactInFence(
 
   // A stale source file or rebuilt index must not silently restore an exact
   // withdrawn claim. Intent commits independently of filesystem availability.
-  // A supersession only expires the row.
-  if (supersession) {
-    await maintenanceTransaction(engine, tx => tx.executeRaw(`UPDATE facts SET valid_until = LEAST(COALESCE(valid_until, now()), now()), expired_at = now()
-      WHERE id = $1 AND expired_at IS NULL`, [factId]));
+  // A supersession or a retirement only expires the row; a supersession with a date ends it there (supersede-interval.ts).
+  if (supersession || opts.retired !== undefined) {
+    await maintenanceTransaction(engine, tx => tx.executeRaw(`UPDATE facts SET valid_until = COALESCE($2::timestamptz, GREATEST(valid_from, LEAST(COALESCE(valid_until, now()), now()))), expired_at = now()
+      WHERE id = $1 AND expired_at IS NULL`, [factId, supersession?.validUntil?.toISOString() ?? null]));
   } else {
     // W1 #6783 §5.1: the withdrawal's ledger publication is marked committed once its transaction commits.
     const publicationId = randomUUID();
@@ -247,7 +267,7 @@ export async function forgetFactInFence(
     row.entity_slug !== null;
 
   if (!canFence) return legacyExpire();
-  if (await isWriteThroughDisabled(engine)) return legacyExpire();
+  if (await isWriteThroughDisabled(engine) || await readOnlyCheckout(engine, row.source_id)) return legacyExpire();
 
   // Look up source.local_path.
   const sources = await engine.executeRaw<SourceRow>(
