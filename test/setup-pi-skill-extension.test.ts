@@ -10,7 +10,7 @@
  * with skill paths, puts the pins in a system prompt section on every run,
  * suggests nothing on custom runs, never suggests a pinned skill or one Pi
  * hides from the model, dedupes within a session until session_compact;
- * a warm run over a catalog of more than 500 skills waits 100 ms (50 ms
+ * a warm run over a catalog of more than 200 skills waits 100 ms (50 ms
  * otherwise, 150 ms while the worker starts); off removes it; a brainless
  * home stays brainless.
  */
@@ -101,7 +101,7 @@ process.exit(0);
 }
 
 describe.skipIf(!NODE)('gbrain setup pi --skill-loading', () => {
-  test('a warm run over a catalog of more than 500 skills waits 100 ms; a smaller catalog keeps 50 ms and the cold first run 150 ms', async () => {
+  test('a warm run over a catalog of more than 200 skills waits 100 ms; a smaller catalog keeps 50 ms and the cold first run 150 ms', async () => {
     const b = box();
     expect((await setup(b, ['--skill-loading', 'resolve'])).exitCode).toBe(0);
     const lib = 'export const GBRAIN_VERSION = "test";\nexport async function resolveSkills(input, opts) { const name = "deadline-" + opts.deadlineMs; return { output: { block: "<skills>" + name + "</skills>", suggestions: [{ name, path: null, match_strength: "name" }], deduped: [], meta: {} } }; }\nexport async function commitSessionAsync() {}\nexport async function buildSkillIndex() {}\n';
@@ -270,5 +270,40 @@ describe.skipIf(!NODE)('doctor skill_resolver: the Pi extension', () => {
     expect(existsSync(join(gbrainHome(b), 'lib', other + '.mjs'))).toBe(true);
     expect(existsSync(join(gbrainHome(b), 'lib', readState(b).library_sha256 + '.mjs'))).toBe(true);
     expect(existsSync(join(gbrainHome(b), 'lib', 'b'.repeat(64) + '.mjs'))).toBe(false);
+  });
+
+  test('composed dependencies: hidden skills stay redacted (never named/advised) and supplied pinned skills satisfy required composes via preloaded', async () => {
+    const b = box();
+    mkdirSync(join(b.skills, 'secret-dep'), { recursive: true });
+    writeFileSync(join(b.skills, 'secret-dep', 'SKILL.md'), '---\nname: secret-dep\ndescription: Hidden internal helper\n---\nSecret.\n');
+    mkdirSync(join(b.skills, 'deploy-secret'), { recursive: true });
+    writeFileSync(join(b.skills, 'deploy-secret', 'SKILL.md'), '---\nname: deploy-secret\ndescription: Use when you launch secret workflow\ncomposes:\n  - skill: secret-dep\n    mode: required\n---\nRun.\n');
+    mkdirSync(join(b.skills, 'deploy-pinned'), { recursive: true });
+    writeFileSync(join(b.skills, 'deploy-pinned', 'SKILL.md'), '---\nname: deploy-pinned\ndescription: Use when you run pinned release pipeline\ncomposes:\n  - skill: calendar-sync\n    mode: required\n---\nRun.\n');
+    expect((await setup(b, ['--skill-loading', 'resolve'])).exitCode).toBe(0);
+    const pin = await runCli(['skills', 'pin', 'add', 'calendar-sync', '--catalog', 'pi-user', '--json'], { env: b.env });
+    expect(pin.exitCode).toBe(0);
+    const loaded = [
+      { name: 'deploy-secret', disableModelInvocation: false },
+      { name: 'secret-dep', disableModelInvocation: true },
+      { name: 'deploy-pinned', disableModelInvocation: false },
+      { name: 'calendar-sync', disableModelInvocation: false },
+    ];
+    const out = drive(b, [
+      ['start', {}],
+      ['run', { prompt: 'launch secret workflow', skills: loaded }],
+      ['run', { prompt: 'run pinned release pipeline', skills: loaded }],
+      ['flush', {}],
+    ]);
+    const hiddenContent = String(out[2]?.result?.message?.content ?? '');
+    expect(hiddenContent).toContain('deploy-secret');
+    expect(hiddenContent).toContain('this prerequisite is unavailable in the current host configuration');
+    expect(hiddenContent).not.toContain('secret-dep');
+    expect(hiddenContent).not.toContain('load it manually');
+    const pinnedContent = String(out[3]?.result?.message?.content ?? '');
+    expect(pinnedContent).toContain('deploy-pinned');
+    expect(pinnedContent).not.toContain('from exclude');
+    expect(pinnedContent).not.toContain('Do not run');
+    expect(pinnedContent).not.toContain('calendar-sync');
   });
 });

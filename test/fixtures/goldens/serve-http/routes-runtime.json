@@ -740,6 +740,145 @@
         {
           "handlers": [
             "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/summary"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/sessions"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/sessions/:id/timeseries"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/sessions/:id"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/cache-health"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/runs"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/status"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "rateLimit#7",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/v1/capabilities"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "rateLimit#7",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/v1/connections"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "rateLimit#7",
+            "guardMutation#8",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/v1/connections/:id/secret"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "rateLimit#7",
+            "guardMutation#8",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/v1/connections/:id/oauth/start"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "rateLimit#7",
+            "guardMutation#8",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/v1/connections/:id/oauth/complete"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "rateLimit#7",
+            "guardMutation#8",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/v1/connections/:id/test"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "rateLimit#7",
+            "guardMutation#8",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/v1/connections/:id/revoke"
+        },
+        {
+          "handlers": [
+            "rateLimit",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/oauth/callback/:provider"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
             "jsonParser",
             "<anonymous>"
           ],
@@ -753,6 +892,96 @@
           ],
           "method": "get",
           "path": "/admin/events"
+        },
+        {
+          "handlers": [
+            "rateLimit#3",
+            "requireRelayAdmin#9",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/grants"
+        },
+        {
+          "handlers": [
+            "rateLimit#3",
+            "requireRelayAdmin#9",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/grants"
+        },
+        {
+          "handlers": [
+            "rateLimit#3",
+            "requireRelayAdmin#9",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/grants/:grantId"
+        },
+        {
+          "handlers": [
+            "rateLimit#3",
+            "requireRelayAdmin#9",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/grants/:grantId/revoke"
+        },
+        {
+          "handlers": [
+            "rateLimit#3",
+            "requireRelayAdmin#9",
+            "<anonymous>"
+          ],
+          "method": "delete",
+          "path": "/admin/grants/:grantId"
+        },
+        {
+          "handlers": [
+            "rateLimit#3",
+            "requireRelayAdmin#9",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/handoff"
+        },
+        {
+          "handlers": [
+            "rateLimit#3",
+            "requireRelayAdmin#9",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/handoff"
+        },
+        {
+          "handlers": [
+            "rateLimit#3",
+            "requireRelayAdmin#9",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/handoff/:handoffId"
+        },
+        {
+          "handlers": [
+            "rateLimit#3",
+            "requireRelayAdmin#9",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/handoff/:handoffId/revoke"
+        },
+        {
+          "handlers": [
+            "rateLimit#3",
+            "requireRelayAdmin#9",
+            "<anonymous>"
+          ],
+          "method": "delete",
+          "path": "/admin/handoff/:handoffId"
         },
         {
           "handlers": [
@@ -779,6 +1008,7 @@
           "handlers": [
             "<anonymous>",
             "<anonymous>",
+            "bearerOrScoped",
             "mcpForegroundMiddleware",
             "<anonymous>",
             "<anonymous>"
@@ -1587,6 +1817,145 @@
         {
           "handlers": [
             "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/summary"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/sessions"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/sessions/:id/timeseries"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/sessions/:id"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/cache-health"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/runs"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/status"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "rateLimit#7",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/v1/capabilities"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "rateLimit#7",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/v1/connections"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "rateLimit#7",
+            "guardMutation#8",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/v1/connections/:id/secret"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "rateLimit#7",
+            "guardMutation#8",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/v1/connections/:id/oauth/start"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "rateLimit#7",
+            "guardMutation#8",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/v1/connections/:id/oauth/complete"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "rateLimit#7",
+            "guardMutation#8",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/v1/connections/:id/test"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "rateLimit#7",
+            "guardMutation#8",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/v1/connections/:id/revoke"
+        },
+        {
+          "handlers": [
+            "rateLimit",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/oauth/callback/:provider"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
             "jsonParser",
             "<anonymous>"
           ],
@@ -1600,6 +1969,96 @@
           ],
           "method": "get",
           "path": "/admin/events"
+        },
+        {
+          "handlers": [
+            "rateLimit#3",
+            "requireRelayAdmin#9",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/grants"
+        },
+        {
+          "handlers": [
+            "rateLimit#3",
+            "requireRelayAdmin#9",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/grants"
+        },
+        {
+          "handlers": [
+            "rateLimit#3",
+            "requireRelayAdmin#9",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/grants/:grantId"
+        },
+        {
+          "handlers": [
+            "rateLimit#3",
+            "requireRelayAdmin#9",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/grants/:grantId/revoke"
+        },
+        {
+          "handlers": [
+            "rateLimit#3",
+            "requireRelayAdmin#9",
+            "<anonymous>"
+          ],
+          "method": "delete",
+          "path": "/admin/grants/:grantId"
+        },
+        {
+          "handlers": [
+            "rateLimit#3",
+            "requireRelayAdmin#9",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/handoff"
+        },
+        {
+          "handlers": [
+            "rateLimit#3",
+            "requireRelayAdmin#9",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/handoff"
+        },
+        {
+          "handlers": [
+            "rateLimit#3",
+            "requireRelayAdmin#9",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/handoff/:handoffId"
+        },
+        {
+          "handlers": [
+            "rateLimit#3",
+            "requireRelayAdmin#9",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/handoff/:handoffId/revoke"
+        },
+        {
+          "handlers": [
+            "rateLimit#3",
+            "requireRelayAdmin#9",
+            "<anonymous>"
+          ],
+          "method": "delete",
+          "path": "/admin/handoff/:handoffId"
         },
         {
           "handlers": [
@@ -1626,6 +2085,7 @@
           "handlers": [
             "<anonymous>",
             "<anonymous>",
+            "bearerOrScoped",
             "mcpForegroundMiddleware",
             "<anonymous>",
             "<anonymous>"

@@ -13,7 +13,7 @@ const root = join(import.meta.dir, '../..');
 const load = (name: string) => loadYaml(readFileSync(join(root, '.github/workflows', name), 'utf8')) as { jobs: Record<string, Job> };
 // A job gated by Trunk Dynamic CI reads needs['dynamic-ci']: no verdict (the filter skipped off pull requests) runs it.
 const evaluate = (expression: string, context: Record<string, unknown>) =>
-  runInNewContext(expression.replace(/^\$\{\{\s*|\s*\}\}$/g, '').replace(/needs\.dynamic-ci\.outputs\.([\w-]+)/g, "needs['dynamic-ci'].outputs['$1']"),
+  runInNewContext(expression.replace(/^\$\{\{\s*|\s*\}\}$/g, '').replace(/needs\.dynamic-ci\.outputs\.([\w-]+)/g, "needs['dynamic-ci'].outputs['$1']").replace(/needs\.macos-scope\./g, "needs['macos-scope']."),
     { fromJSON: JSON.parse, cancelled: () => false, needs: { 'dynamic-ci': { outputs: {} }, changes: { result: 'success', outputs: {} } }, ...context }, { timeout: 100 });
 
 function cells(job: Job, context: Record<string, unknown>): string[] {
@@ -167,7 +167,8 @@ esac
   test('security and persistence matrices run every supported Bun version on every event that runs them; pull requests run only the crash robot and convergence', () => {
     // The changes job's macos output: never 'run' on a pull request; 'run' on every full event whose changes select macOS.
     const on = (event_name: string, macos = event_name === 'pull_request' ? 'skip' : 'run') =>
-      ({ github: { event_name }, inputs: {}, needs: { 'dynamic-ci': { outputs: {} }, changes: { result: 'success', outputs: { macos } } } });
+      ({ github: { event_name }, inputs: {}, needs: { 'dynamic-ci': { outputs: {} }, changes: { result: 'success', outputs: { macos: event_name === 'workflow_dispatch' ? 'run' : macos } },
+        'macos-scope': { result: event_name === 'workflow_dispatch' ? 'success' : 'skipped', outputs: { macos: event_name === 'workflow_dispatch' ? macos : '' } } } });
     const security = load('test.yml').jobs['security-regressions'];
     const persistence = load('persistence-validation.yml').jobs;
     const cheap = [security, persistence['crash-robot']!, persistence.convergence!];
@@ -303,6 +304,19 @@ esac
     expect(evaluate(expression, { github: { event_name: 'pull_request' } })).toBe('10001');
     expect(evaluate(expression, { github: { event_name: 'merge_group' } })).toBe('10001');
     for (const event_name of ['push', 'schedule', 'workflow_dispatch']) expect(evaluate(expression, { github: { event_name } })).toBe('100001');
+  });
+
+  // The shadow seed suites compare text folding against the database, so a
+  // floating image tag on a gate VM or the local gate changes their result.
+  test('the VM gate and the local gate run the Postgres image digest that CI shadow jobs pin', () => {
+    const read = (path: string) => readFileSync(join(root, path), 'utf8');
+    const pinned = (load('rust-addon-required.yml').jobs['rust-addon-shard'] as any).services.postgres.image as string;
+    expect(pinned).toMatch(/^pgvector\/pgvector:pg16@sha256:[0-9a-f]{64}$/);
+    expect(/PG_IMAGE="\$\{PG_IMAGE:-([^}]+)\}"/.exec(read('scripts/ubicloud/setup-ci-vm.sh'))?.[1]).toBe(pinned);
+    const compose = loadYaml(read('docker-compose.ci.yml')) as { services: Record<string, { image?: string }> };
+    const servers = Object.entries(compose.services).filter(([name]) => /^postgres-\d+$/.test(name));
+    expect(servers).toHaveLength(4);
+    for (const [, service] of servers) expect(service.image).toBe(pinned);
   });
 
   // #4479: a local gate or VM on a different Bun than CI produced

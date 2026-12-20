@@ -20,7 +20,7 @@
 export const PAGES_SUBCOMMANDS = ['purge-deleted', 'purges', 'unpurge', 'unsearchable', 'ghosts', 'status', 'prune-history'] as const;
 export const CACHE_SUBCOMMANDS = ['stats', 'clear', 'prune'] as const;
 export const INTEGRITY_SUBCOMMANDS = ['check', 'auto', 'review', 'reset-progress'] as const;
-export const HOOK_SUBCOMMANDS = ['session-start', 'user-prompt', 'stop', 'session-end', 'compact'] as const;
+export const HOOK_SUBCOMMANDS = ['session-start', 'user-prompt', 'stop', 'session-end', 'compact', 'pre-tool', 'post-tool', 'policy-fetch'] as const;
 export const SEARCH_SUBCOMMANDS = ['modes', 'stats', 'tune', 'diagnose'] as const;
 export const EDGE_PROPOSALS_SUBCOMMANDS = ['list', 'show', 'accept', 'reject', 'undo', 'date', 'retry'] as const;
 export const MEMORY_PROPOSALS_SUBCOMMANDS = ['list', 'show', 'approve', 'deny'] as const;
@@ -30,11 +30,13 @@ export const CORE_SUBCOMMANDS = ['list', 'show', 'status', 'add', 'remove', 'dif
 export const LOOPS_SUBCOMMANDS = ['list', 'show', 'done', 'drop', 'mute', 'unmute'] as const;
 export const BATCH_SUBCOMMANDS = ['status', 'cancel', 'release', 'pickup', 'allow', 'revoke'] as const;
 export const HOUSEHOLD_SUBCOMMANDS = ['due', 'add', 'mark', 'list', 'replace', 'template'] as const;
-export const CORRECT_SUBCOMMANDS = ['status', 'resume'] as const;
+export const CORRECT_SUBCOMMANDS = ['status', 'resume', 'explain'] as const;
 export const RULES_SUBCOMMANDS = ['list', 'show', 'approve', 'retire', 'check'] as const;
 export const GUESTS_SUBCOMMANDS = ['init', 'promote', 'grant-owner-clients'] as const;
 export const PEOPLE_SUBCOMMANDS = ['candidates', 'promote', 'reject', 'hold', 'undo'] as const;
 export const CLAIMS_SUBCOMMANDS = ['check'] as const;
+export const EPISODE_SUBCOMMANDS = ['preview', 'enable', 'status', 'sync', 'disable', 'revoke', 'import', 'report', 'query', 'export', 'purge'] as const;
+export const WORKS_SUBCOMMANDS = ['feeds', 'add', 'refresh', 'import', 'attach-transcript', 'transcript', 'confirm-role', 'adopt', 'remove', 'restore', 'list', 'status'] as const;
 export const SCHEMA_SUBCOMMANDS = [
   'active', 'list', 'show', 'validate', 'use', 'detect', 'suggest', 'review-candidates', 'init', 'fork', 'edit',
   'diff', 'graph', 'lint', 'explain', 'review-orphans', 'downgrade', 'usage', 'stats', 'cardinality-preview',
@@ -53,6 +55,7 @@ export interface RouterInventory {
 
 /** Every router command with an inventory, keyed by command name. */
 export const ROUTERS: Readonly<Record<string, RouterInventory>> = {
+  episodes: { subcommands: EPISODE_SUBCOMMANDS, bareHelpFirst: true },
   pages: { subcommands: PAGES_SUBCOMMANDS, bareHelpFirst: true },
   cache: { subcommands: CACHE_SUBCOMMANDS, bareHelpFirst: true },
   integrity: { subcommands: INTEGRITY_SUBCOMMANDS, bareHelpFirst: true },

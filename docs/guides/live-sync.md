@@ -13,6 +13,29 @@ results erode trust. The brain becomes unreliable.
 With this: edits show up in search within minutes. The vector DB stays current
 with the brain repo automatically. You never have to remember to run sync.
 
+**Say to your agent:** *"Check whether my latest commit is indexed without starting a blocking sync."*
+
+## Bare `gbrain sync` while autopilot is live
+
+When a healthy `gbrain autopilot` daemon (or a live managed Postgres resident
+notifier) is already syncing the brain, running bare `gbrain sync` (with no
+`--source`, `--all`, `--foreground`, or other explicit flags; `--json` is
+allowed) does **not** start a blocking synchronous full-tree scan or wait on
+an active drain lease:
+
+1. It verifies daemon liveness against the lock PID, pause/disable markers, and
+   heartbeat staleness threshold (a crashed, paused, disabled, or stale-heartbeat
+   daemon fails open and runs the normal synchronous sync).
+2. It reads the target source's current `last_commit` against `HEAD`. If
+   already up to date, it exits `0` immediately; if behind, it records a
+   wanted marker and enqueues or coalesces a single-flight background `sync`
+   job for autopilot.
+3. Pass `gbrain sync --foreground` to force a synchronous inline run, or scope
+   to one source with `gbrain sync --source <id> --no-pull`. Under live
+   autopilot, a scoped `--source <id>` without `--foreground` or `--timeout`
+   also returns immediately with `drain_lease_held` (after recording a wanted
+   marker) if another healthy drainer already holds that source's drain lease.
+
 ## Catching up a large backlog on managed Postgres
 
 On a managed brain (managed persistence on, Postgres), every changed file
@@ -96,7 +119,7 @@ trips and does not use bulk groups.
 unchanged file, or a delete of a page that is already deleted) and advanced
 the cursor without a request. The ETA covers indexing only; embeddings and
 extraction queued by the run drain afterwards. Measured throughput by database
-distance is in [`docs/eval/managed-sync-catchup.md`](../eval/managed-sync-catchup.md).
+distance is in [`internal/docs/eval/managed-sync-catchup.md`](../../internal/docs/eval/managed-sync-catchup.md).
 
 The run ends in exactly one outcome:
 
@@ -280,66 +303,41 @@ entirely. Verify by running `gbrain sync` and checking that the page count in
 
 ### The Primitives
 
-Always chain sync + embed:
+Register your repo once with `gbrain sources add <id> --path ~/brain`, then chain sync + embed:
 
 ```bash
-gbrain sync --repo /path/to/brain && gbrain embed --stale
+gbrain sync --source <id> && gbrain embed --stale
 ```
 
-- `gbrain sync --repo <path>` -- one-shot incremental sync. Detects changes via
-  `git diff`, imports only what changed. **Commit-driven:** it imports
-  *committed* changes; uncommitted edits and untracked files are counted and
-  reported as drift, not silently ignored (see Tricky Spot 7). For small
-  changesets (<= 100 files), embeddings are generated inline during import —
-  unless the inline cost gate intervenes: when the estimated embedding spend
-  crosses the configured floor in a non-interactive session (cron, `--json`),
-  sync auto-defers embeds to a capped `embed-backfill` job instead of spending
-  silently. Either way the chunks get embedded; a deferred run just finishes
-  asynchronously. See [spend controls](../operations/spend-controls.md).
-- `gbrain embed --stale` -- backfill embeddings for any chunks that don't have
-  them. Safety net for large syncs (>100 files) or prior `--no-embed` runs.
-  On a keyless brain (installed with `--no-embedding`), a bare stale embed
-  refuses cleanly — exit 0 with a stderr note — so this chain is safe to
-  schedule on keyless installs; keyword search keeps working. Explicit embed
-  requests (a slug, `--slugs`, `--all`) still exit 1 on a keyless brain.
-- `gbrain sync --watch --repo <path>` -- foreground polling loop, every 60s
-  (configurable with `--interval N`). Embeds inline for small changesets. Exits
-  after 5 consecutive failures, so run under a process manager or pair with a
-  cron fallback.
+- `gbrain sync --source <id>` (or `--repo <path>` for a registered source) --
+  one-shot incremental sync via `git diff`. **Commit-driven:** it imports
+  *committed* changes and reports uncommitted edits as drift (see Tricky Spot 7).
+  Changesets <= 100 files embed inline unless the non-interactive cost gate
+  auto-defers them to a capped `embed-backfill` job; see [spend controls](../operations/spend-controls.md).
+- `gbrain embed --stale` -- backfills unembedded chunks after large or `--no-embed`
+  syncs. Keyless installs (`--no-embedding`) exit 0 with a stderr note so the
+  chain stays safe in cron; explicit embed targets still exit 1 keyless.
+- `gbrain sync --watch --source <id>` -- foreground polling loop (every 60s,
+  `--interval N`). Exits after 5 consecutive failures; run under a supervisor or
+  pair with cron.
 
 ### Approach 1: Cron Job (recommended)
 
-Run every 5-30 minutes. Works with any cron scheduler.
+Run every 5-30 minutes: `gbrain sync --source <id> && gbrain embed --stale`.
 
-```bash
-gbrain sync --repo /data/brain && gbrain embed --stale
-```
-
-**OpenClaw:**
-```
-Name: gbrain-auto-sync
-Schedule: */15 * * * *
-Prompt: "Run: gbrain sync --repo /data/brain && gbrain embed --stale
-  Log the result. If sync errors mention an unreachable host or timeout,
-  the direct connection isn't reachable over IPv4 (set
-  GBRAIN_DIRECT_DATABASE_URL to the Session pooler, or enable the IPv4 add-on)."
-```
+**OpenClaw:** schedule `*/15 * * * *` with `gbrain sync --source <id> && gbrain embed --stale`;
+if sync reports an unreachable host or timeout, set `GBRAIN_DIRECT_DATABASE_URL` to the
+Session pooler (or enable the IPv4 add-on).
 
 **Hermes:**
 ```
-/cron add "*/15 * * * *" "Run gbrain sync --repo /data/brain &&
-  gbrain embed --stale. Log the result." --name "gbrain-auto-sync"
+/cron add "*/15 * * * *" "Run gbrain sync --source <id> && gbrain embed --stale. Log the result." --name "gbrain-auto-sync"
 ```
 
 ### Approach 2: Long-Lived Watcher
 
-For near-instant sync (60s polling). Run under a process manager that
-auto-restarts on exit. Pair with a cron fallback since `--watch` exits
-on repeated failures.
-
-```bash
-gbrain sync --watch --repo /data/brain
-```
+Run `gbrain sync --watch --source <id>` under a restarting supervisor and pair
+with cron (exits after 5 consecutive failures).
 
 ### Autopilot and the jobs worker
 
@@ -348,18 +346,19 @@ The autopilot daemon is HEAD-driven and an idle `gbrain jobs work` wakes on a qu
 
 ### Approach 3: Git Hook / Webhook
 
-Triggers sync on push events for instant sync (<5s).
-
-- **GitHub webhook:** Set up the webhook to call
-  `gbrain sync --repo /data/brain && gbrain embed --stale`.
-  Verify `X-Hub-Signature-256` against a shared secret.
-- **Git post-receive hook:** If the brain repo is on the same machine.
+- **GitHub webhook:** call `gbrain sync --source <id> && gbrain embed --stale` after
+  verifying `X-Hub-Signature-256`.
+- **Git post-receive hook:** run the same command when the repo is local.
 
 ### What Gets Synced
 
 Sync only indexes "syncable" markdown files. These are excluded by design:
 - Hidden paths (`.git/`, `.raw/`, etc.) and vendored/generated trees
   (`node_modules/`, `dist/`, `build/`, `venv/`)
+- Retired and staging underscore-prefixed paths under `atoms/` (`atoms/_culled/`,
+  `atoms/_merged/`, `atoms/_review/`, `atoms/_extraction-*`, and nested
+  `atoms/**/_*`); excluding them skips new imports without deleting already-indexed
+  pages or files on disk
 - Meta files: `README.md`, `index.md`, `schema.md`, `log.md`, `RESOLVER.md` at any depth
   (and `AGENTS.md`, `CLAUDE.md` at the source root), unless the file is a typed page (below)
 
@@ -378,7 +377,8 @@ tree once; it deletes or rewrites nothing else. A meta file whose frontmatter
 `slug: acme-example`, in `projects/acme-example/index.md`) stays skipped, since the slug conflicts with
 its path; remove the `slug:` line to make it a page (#7341).
 
-A dot-directory you deliberately keep content in (say `.decisions/`) can be
+A dot-directory you deliberately keep content in (say `.decisions/`) or a
+retired/staging path under `atoms/` (say `atoms/_culled/**`) can be
 waived back in with `--include-hidden '<glob>'` on `gbrain sync` — the glob
 names exactly which hidden paths to admit
 (`gbrain sync --include-hidden '.decisions/**'`); everything else hidden
@@ -388,8 +388,9 @@ waiver hold on every path — `sync --all`, autopilot, the dream cycle — persi
 it as the `sync.include_hidden` config key (same dialect as `sync.exclude`; a
 trailing `/` means the whole subtree). Unset admits nothing, and a per-call
 flag unions with the persisted list rather than replacing it. One remaining
-bound: neither form reaches a non-git directory's filesystem-walk import
-fallback (every git-tracked source, the normal case, is covered).
+bound: for dot-directories, neither form reaches a non-git directory's
+filesystem-walk import fallback (every git-tracked source, the normal case, is
+covered; retired `atoms/**/_*` paths honor `includeHidden` on both routes).
 
 **Say to your agent:** *"index my repo's .github folder on every sync"* — your
 agent runs `gbrain config set sync.include_hidden '.github/'`.

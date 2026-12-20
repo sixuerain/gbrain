@@ -61,6 +61,8 @@ import { isSyncStrategy, type SyncStrategy } from './sync.ts';
 import { DEFAULT_CALENDAR_ID } from './google/types.ts';
 import { resolveSourceWithTier, type SourceTier } from './source-resolver.ts';
 import { deleteSourceRow } from './source-delete.ts';
+import { inspectSourceEpisodeEnrollments, type SourceEpisodeEnrollment } from './engine-sql/episode-removal.ts';
+import { episodeEnrolledError, episodeRemedyCommand, withSourceCleanupClaim } from './episodes/removal-guard.ts';
 import { ensureOwnerOnlyMarkTriggersAtRun } from './access/owner-only-marks.ts';
 import { defaultCloneDir, isOwnedClone } from './url-clone.ts';
 import { hookSessionCwd } from './session-cwd.ts';
@@ -240,6 +242,8 @@ export interface AddSourceOpts {
   imessage?: import('./imessage/source-add.ts').AddSourceIMessageOpts;
   /** Register an apple-contacts source (GBrain Helper's Contacts route over the network); owner-only. See src/core/apple-contacts/. */
   appleContacts?: import('./apple-contacts/source-add.ts').AddSourceAppleContactsOpts;
+  /** Register a published-works catalog source (deterministic zero-AI public catalog). See src/core/published-works/. */
+  publishedWorks?: import('./published-works/source-add.ts').AddSourcePublishedWorksOpts;
 }
 
 export interface RemoveSourceOpts {
@@ -250,6 +254,8 @@ export interface RemoveSourceOpts {
   keepStorage?: boolean;
   requestId?: string;
   expectedIncarnation?: string;
+  /** Trust boundary (fail-closed when unset): host durability teardown runs only when strictly false. */
+  remote?: boolean;
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
@@ -448,7 +454,7 @@ export async function assertNoOverlappingPath(
  * pages into --dir, inside a Git checkout that no other source covers (a nested
  * root would import every page twice).
  */
-async function insertApiSource(engine: BrainEngine, opts: AddSourceOpts, kind: 'meetings' | 'slack' | 'imessage' | 'apple-contacts'): Promise<void> {
+async function insertApiSource(engine: BrainEngine, opts: AddSourceOpts, kind: 'meetings' | 'slack' | 'imessage' | 'apple-contacts' | 'published-works'): Promise<void> {
   if (kind === 'imessage') {
     const { imessageSourceConfig } = await import('./imessage/source-add.ts');
     await engine.executeRaw('INSERT INTO sources (id, name, local_path, config) VALUES ($1, $2, NULL, $3::text::jsonb)',
@@ -459,7 +465,13 @@ async function insertApiSource(engine: BrainEngine, opts: AddSourceOpts, kind: '
   }
   const { chooseMeetingsRecord, meetingsSourceConfig } = await import('./meetings/source-add.ts');
   const { slackSourceConfig } = await import('./slack/source-add.ts');
-  const request = kind === 'apple-contacts' ? opts.appleContacts! : kind === 'slack' ? opts.slack! : opts.meetings!;
+  let pwOpts = opts.publishedWorks;
+  if (kind === 'published-works' && pwOpts) {
+    const { preflightPublishedWorksAdd } = await import('./published-works/source-add.ts');
+    const pre = await preflightPublishedWorksAdd(engine, opts.id, pwOpts);
+    pwOpts = { ...pwOpts, feeds: pre.feeds };
+  }
+  const request = kind === 'published-works' ? pwOpts! : kind === 'apple-contacts' ? opts.appleContacts! : kind === 'slack' ? opts.slack! : opts.meetings!;
   const choice = chooseMeetingsRecord(opts.id, request.record, request.dir, kind);
   if (choice.dir) {
     const overlap = (await engine.executeRaw<{ id: string; local_path: string }>('SELECT id,local_path FROM sources WHERE local_path IS NOT NULL'))
@@ -471,13 +483,33 @@ async function insertApiSource(engine: BrainEngine, opts: AddSourceOpts, kind: '
   await engine.executeRaw(
     `INSERT INTO sources (id, name, local_path, config)
          VALUES ($1, $2, $3, $4::text::jsonb)`,
-    [opts.id, opts.name ?? opts.id, choice.dir, JSON.stringify(kind === 'apple-contacts'
+    [opts.id, opts.name ?? opts.id, choice.dir, JSON.stringify(kind === 'published-works'
+      ? (await import('./published-works/source-add.ts')).publishedWorksSourceConfig(pwOpts!, choice, opts.federated, false)
+      : kind === 'apple-contacts'
       ? (await import('./apple-contacts/source-add.ts')).appleContactsSourceConfig(opts.appleContacts!, choice, opts.federated)
       : kind === 'slack' ? slackSourceConfig(opts.slack!, choice, opts.federated, false)
       : meetingsSourceConfig(opts.meetings!, choice, opts.federated, false))],
   );
   // GST-3032: an apple-contacts source is owner-only, so lineage reads close now, as for imessage.
   if (kind === 'apple-contacts') await ensureOwnerOnlyMarkTriggersAtRun(engine, true);
+}
+
+async function assertAddLocalPathClear(
+  engine: BrainEngine,
+  opts: AddSourceOpts,
+  finalPath: string,
+  hasRemoteUrl: boolean,
+): Promise<void> {
+  await assertNoOverlappingPath(engine, opts.id, finalPath);
+  if (
+    hasRemoteUrl || opts.force ||
+    opts.github || opts.google || opts.meetings || opts.slack || opts.imessage || opts.appleContacts || opts.publishedWorks
+  ) return;
+  const { findPriorDirectoryImport, duplicateImportErrorText } = await import('./duplicate-import-check.ts');
+  const priorImports = await findPriorDirectoryImport(engine, finalPath, opts.id);
+  if (priorImports.length > 0) {
+    throw new SourceOpError('overlapping_path', duplicateImportErrorText(opts.id, finalPath, priorImports));
+  }
 }
 
 export async function addSource(
@@ -544,7 +576,7 @@ export async function addSource(
     !!opts.localPath &&
     !opts.remoteUrl &&
     !opts.github &&
-    !opts.google && !opts.meetings && !opts.slack && !opts.imessage && !opts.appleContacts;
+    !opts.google && !opts.meetings && !opts.slack && !opts.imessage && !opts.appleContacts && !opts.publishedWorks;
   if (existing.length > 0 && !attachPath) {
     const pathNote = existing[0]!.local_path
       ? ` with local_path ${existing[0]!.local_path}`
@@ -576,7 +608,7 @@ export async function addSource(
   if (parsedUrl) {
     finalPath = opts.cloneDir ?? defaultCloneDir(opts.id);
   }
-  if (finalPath) await assertNoOverlappingPath(engine, opts.id, finalPath);
+  if (finalPath) await assertAddLocalPathClear(engine, opts, finalPath, !!parsedUrl);
 
   // ── Path A: --url (clone + INSERT + rename) ────────────────────────────
   if (parsedUrl) {
@@ -720,8 +752,8 @@ export async function addSource(
            VALUES ($1, $2, $3, $4::text::jsonb)`,
       [opts.id, displayName, finalPath, JSON.stringify(config)],
     );
-  } else if (opts.meetings || opts.slack || opts.imessage || opts.appleContacts) {
-    await insertApiSource(engine, opts, opts.appleContacts ? 'apple-contacts' : opts.imessage ? 'imessage' : opts.slack ? 'slack' : 'meetings');
+  } else if (opts.meetings || opts.slack || opts.imessage || opts.appleContacts || opts.publishedWorks) {
+    await insertApiSource(engine, opts, opts.publishedWorks ? 'published-works' : opts.appleContacts ? 'apple-contacts' : opts.imessage ? 'imessage' : opts.slack ? 'slack' : 'meetings');
   } else {
     // ── Path B: --path or no path (existing behavior, pre-v0.28) ─────────
     // #2707: only validate when the path actually exists — a not-yet-created
@@ -955,6 +987,9 @@ export interface RemoveResult {
   clone_skipped_reason?: 'relative_path';
   /** GST-3022: chat-day files under .gbrain-owned/<id>/ the removal takes out in one commit (or keeps, with keepStorage). */
   owned_files?: number;
+  episode_blocked?: boolean;
+  episode_enrollments?: SourceEpisodeEnrollment[];
+  episode_remedy?: string;
   dryRun: boolean;
 }
 
@@ -998,6 +1033,7 @@ export async function removeSource(
 
   const pageCount = await countAllPages(engine, opts.id);
   const ownedFiles = await (await import('./owned-folder/remove.ts')).previewOwnedRemoval(engine, opts.id);
+  const episodeEnrollments = await inspectSourceEpisodeEnrollments(engine, opts.id);
 
   if (opts.dryRun) {
     return {
@@ -1006,6 +1042,11 @@ export async function removeSource(
       clone_removed: false,
       clone_path: src.local_path,
       ...(ownedFiles ? { owned_files: ownedFiles } : {}),
+      ...(episodeEnrollments.length > 0 ? {
+        episode_blocked: true,
+        episode_enrollments: episodeEnrollments,
+        episode_remedy: episodeRemedyCommand(opts.id, episodeEnrollments),
+      } : {}),
       dryRun: true,
     };
   }
@@ -1013,43 +1054,70 @@ export async function removeSource(
 
   await assertUnmanagedCanonicalWriter(engine, 'sources remove');
 
-  // Confirmation gate (caller should usually have already shown the impact
-  // preview from destructive-guard.ts).
+  if (episodeEnrollments.length > 0) {
+    throw episodeEnrolledError(opts.id, episodeEnrollments, { operation: 'remove' });
+  }
+
   if (pageCount > 0 && !opts.confirmDestructive && !opts.yes) {
     throw new SourceOpError(
-      'protected_id', // closest existing code; caller can frame as "needs confirm"
+      'protected_id',
       `Refusing to remove source "${opts.id}" with ${pageCount} pages without --confirm-destructive or --yes.`,
     );
   }
 
-  // Decide whether we own the clone dir before removing the row.
   const remoteUrl = getRemoteUrl(src.config);
   const ghCfg = (typeof src.config === 'string' ? JSON.parse(src.config) : (src.config ?? {})) as Record<string, unknown>;
-  // v0.46: github-kind mirrors at the default clone location are owned by
-  // gbrain (gh_managed marker) and get the same cleanup as --url clones.
   const ghManaged = ghCfg.kind === 'github' && ghCfg.gh_managed === true;
-  // v0.47: google-kind mirrors mark g_managed the same way.
   const gManaged = ghCfg.kind === 'google' && ghCfg.g_managed === true;
   const cloneRoot = gbrainPath('clones');
   let cloneRemoved = false;
   let cloneSkippedReason: RemoveResult['clone_skipped_reason'];
+  let cleanManagedClone = false;
   if (!opts.keepStorage && src.local_path && (remoteUrl || ghManaged || gManaged) && !isHostAbsolutePath(src.local_path)) {
     cloneSkippedReason = 'relative_path';
+  } else if (
+    !opts.keepStorage &&
+    src.local_path &&
+    (remoteUrl || ghManaged || gManaged) &&
+    isPathContained(src.local_path, cloneRoot)
+  ) {
+    try {
+      const lst = lstatSync(src.local_path);
+      if (lst.isSymbolicLink()) {
+        throw new SourceOpError(
+          'symlink_escape',
+          `Refusing to delete clone at ${src.local_path}: path is a symlink.`,
+        );
+      }
+      cleanManagedClone = true;
+    } catch (e) {
+      if (e instanceof SourceOpError) throw e;
+      console.error(
+        `[gbrain] WARN: clone cleanup at ${src.local_path} failed: ${(e as Error).message}`,
+      );
+    }
+  }
+
+  const deleted = await withSourceCleanupClaim(
+    engine,
+    { sourceId: opts.id, operation: 'remove', holder: 'unmanaged:sources-ops' },
+    (claim) => import('./owned-folder/remove.ts').then(({ removeOwnedFolderThen }) =>
+      removeOwnedFolderThen(engine, opts.id, { keep: opts.keepStorage, existingClaim: claim }, (activeClaim) => deleteSourceRow(engine, opts.id, { claim: activeClaim }))),
+  );
+
+  if (deleted && opts.remote === false) {
+    const { teardownDeletedSourceDurability } = await import('./brain-repo-durability.ts');
+    await teardownDeletedSourceDurability(opts.id, src.local_path);
+  }
+
+  if (cloneSkippedReason === 'relative_path' && src.local_path) {
     const cloneDir = defaultCloneDir(opts.id);
     console.error(
       `[gbrain] WARN: clone cleanup skipped for "${opts.id}": its stored local_path "${src.local_path}" is not absolute on this host, so it would name the current directory. ` +
       (existsSync(cloneDir) ? `gbrain's clone directory for this source is ${cloneDir}; delete it by hand if you still want it gone (a later sources add ${opts.id} --url refuses while it holds files).` : 'Delete the clone by hand if you still want it gone.'),
     );
-  } else if (
-    !opts.keepStorage &&
-    src.local_path &&
-    (remoteUrl || ghManaged || gManaged) && // only auto-clean when gbrain managed the dir
-    isPathContained(src.local_path, cloneRoot)
-  ) {
+  } else if (deleted && cleanManagedClone && src.local_path) {
     try {
-      // Extra symlink-escape paranoia: lstat the resolved final path; if
-      // it's a symlink itself (not just contained under the parent), bail
-      // out rather than rm -rf following the link.
       const lst = lstatSync(src.local_path);
       if (lst.isSymbolicLink()) {
         throw new SourceOpError(
@@ -1061,15 +1129,11 @@ export async function removeSource(
       cloneRemoved = true;
     } catch (e) {
       if (e instanceof SourceOpError) throw e;
-      // Don't fail the whole remove if rmSync had a permission hiccup — log
-      // and continue. The DB row deletion is the user-facing operation.
       console.error(
         `[gbrain] WARN: clone cleanup at ${src.local_path} failed: ${(e as Error).message}`,
       );
     }
   }
-
-  await (await import('./owned-folder/remove.ts')).removeOwnedFolderThen(engine, opts.id, { keep: opts.keepStorage }, () => deleteSourceRow(engine, opts.id));
 
   return {
     id: opts.id,

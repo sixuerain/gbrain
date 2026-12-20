@@ -1,5 +1,5 @@
 import { OperationError, opError } from '../ops/contract.ts';
-import { callerAccessAllowedSql, callerIdentities, currentCallerAccess, labelledOnlyForSql, OWNER_MEMBER_KEY, privacyPartSql, privatePagesFilterForCaller, readHonorAliases, readPolicyFragment, readRemotePolicyNow, resolveExcludePrivatePages, withCallerAccess } from '../search/private-visibility.ts';
+import { callerAccessAllowedSql, callerIdentities, currentCallerAccess, labelledOnlyForSql, OWNER_MEMBER_KEY, privacyPartSql, privatePagesFilterForCaller, readHonorAliases, readPolicyFragment, readRemotePolicyNow, resolveExcludePrivatePages, withCallerAccess, type CallerAccess } from '../search/private-visibility.ts';
 import { anyLabelledOnlyMember, labelledOnlyFor } from '../access/labelled-only.ts';
 import { hostFix } from '../ops/op-fix.ts';
 import { parseMarkdown } from '../markdown.ts';
@@ -21,7 +21,7 @@ import { renderWriterReadPolicy, type WriterReadPolicy } from '../engine-sql/rem
 
 /** An engine that also reads a stored writer's slug fence (storedOwnerSpeaksForItself and the checks that call it). */
 /** An engine that resolves a writer's live member identity (access/caller.ts memberIdentityFor). */
-export type MemberEngine = SqlEngine & Pick<BrainEngine, 'readLiveMember' | 'hasLabelledOnlyMember' | 'getConfig' | 'readLinkedMember'>;
+export type MemberEngine = SqlEngine & Pick<BrainEngine, 'readLiveMember' | 'hasLabelledOnlyMember' | 'getConfig' | 'readLinkedMember' | 'readAccessMembers'>;
 export type FenceEngine = MemberEngine & Pick<BrainEngine, 'readWriterSlugFence'>;
 
 /** An engine that also runs the opening probe of a page write's visibility check (authorizePageVisibility). */
@@ -359,6 +359,36 @@ export async function storedWriterReadsHeld(engine: MemberEngine, authority: Wri
  */
 export async function storedOwnerWrite(engine: FenceEngine, authority: WriteAuthority): Promise<boolean> {
   return !!authority.ownerWrite && hasScope(authority.scopes, 'write') && await storedOwnerSpeaksForItself(engine, authority, authority.ownerWrite);
+}
+
+/**
+ * Live CallerAccess re-resolved from a stored remote write's authority for own-member-page target checks
+ * (forget preparation/validation and remember preparation/validation). Honors live member identity, groups,
+ * folder rules, pending coverage, and owner status while failing closed on revoked or unreadable credentials
+ * and keeping privateReadableSources empty (matching dispatch.ts mutating-op stripping).
+ */
+export async function storedMemberCallerAccess(
+  engine: BrainEngine,
+  authority: WriteAuthority,
+  excludePrivate: boolean,
+): Promise<Partial<CallerAccess>> {
+  const [policy, owner] = await Promise.all([
+    writerReadPolicy(engine, authority, true),
+    storedOwnerSpeaksForItself(engine, authority),
+  ]);
+  const singleOrNoAudience = !authority.actingFor
+    || (Array.isArray(authority.actingFor) && authority.actingFor.length === 1 && authority.actingFor[0]!.startsWith('member:'));
+  return {
+    identity: policy.identities.length === 1 ? policy.identities[0]! : [],
+    audienceIdentities: policy.identities.length > 1 ? policy.identities : [],
+    satisfiedRuleIds: policy.satisfiedRuleIds,
+    folderCoverage: policy.folderCoverage,
+    owner,
+    hidePrivate: (excludePrivate || authority.excludePrivate === true || !singleOrNoAudience) && !owner,
+    privateReadableSources: [],
+    restricted: true,
+    labelledOnly: policy.labelledOnly,
+  };
 }
 
 /**

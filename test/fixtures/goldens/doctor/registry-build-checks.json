@@ -43,6 +43,14 @@
       },
       {
         "category": "skill",
+        "name": "skill_save_hooks"
+      },
+      {
+        "category": "skill",
+        "name": "skill_follow_health"
+      },
+      {
+        "category": "skill",
         "name": "skillpack_update_incomplete"
       },
       {
@@ -208,6 +216,10 @@
       {
         "category": "ops",
         "name": "graduation_interrupted"
+      },
+      {
+        "category": "ops",
+        "name": "mount_path_boundary"
       },
       {
         "category": "meta",
@@ -922,6 +934,10 @@
         "name": "unattended_maintenance"
       },
       {
+        "category": "ops",
+        "name": "brain_audience"
+      },
+      {
         "category": "brain",
         "name": "transcript_archive_freshness"
       },
@@ -1075,6 +1091,14 @@
       },
       {
         "category": "brain",
+        "name": "policy_served_mismatch"
+      },
+      {
+        "category": "brain",
+        "name": "policy_hook_missing"
+      },
+      {
+        "category": "brain",
         "name": "rules_regression"
       },
       {
@@ -1168,6 +1192,18 @@
       {
         "category": "brain",
         "name": "core_memory"
+      },
+      {
+        "category": "brain",
+        "name": "compiled_context_withdrawal_stale"
+      },
+      {
+        "category": "brain",
+        "name": "compiled_context_withdrawal_hygiene"
+      },
+      {
+        "category": "brain",
+        "name": "legacy_facts_read_guard"
       },
       {
         "category": "ops",

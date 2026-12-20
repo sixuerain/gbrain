@@ -101,6 +101,7 @@ const ON_THIS_DAY_ANCHOR = SAME_MMDD_THIS_YEAR > ANNIVERSARY
 
 // ─── The matrix ────────────────────────────────────────────────────────────
 const MATRIX: Row[] = [
+  { name: 'episode_query', mode: 'skip', reason: 'Separate enrollment and explicit private grant, not page data. test/episodes-scope.test.ts runs real remote dispatch with two dedicated sources and all five views on the shared PostgreSQL/PGLite contract.' },
   // LLM/eval/pipeline-dependent — owned by dedicated suites.
   { name: 'entity', mode: 'skip', reason: 'MEMORY_VERBS conformance suite owns it; LLM-shaped output' },
   { name: 'synthesize', mode: 'skip', reason: 'LLM-dependent; keyless envs cannot run it — verbs conformance owns the error path' },
@@ -136,6 +137,7 @@ const MATRIX: Row[] = [
   { name: 'whoami', mode: 'brainwide', args: {}, rationale: 'caller identity/transport echo, no page data' },
   { name: 'policy_check', mode: 'brainwide', args: { verb: 'send' }, rationale: 'derived decision from the owner-approved agent policy (rule id, revision, state); no page data from any source' },
   { name: 'agent_policy', mode: 'brainwide', args: {}, rationale: 'the owner-approved agent policy rules (brain-wide by design, company-only for member credentials); no page data from any source' },
+  { name: 'policy_snapshot', mode: 'brainwide', args: {}, rationale: 'the served policy snapshot (brain-wide by design, company-only for member credentials); no page data from any source' },
   { name: 'capabilities', mode: 'brainwide', args: {}, rationale: 'per-op served/listed/callable flags for this connection; no page data' },
   { name: 'ledger', mode: 'brainwide', args: {}, rationale: 'derived totals over the agent_action pages the caller can read (default source; a member reads its own, a guest none); no page text' },
   { name: 'ledger_entries', mode: 'brainwide', args: {}, rationale: 'derived fields of the agent_action pages the caller can read (default source; a member reads its own, a guest none); no page body' },
@@ -184,6 +186,12 @@ const MATRIX: Row[] = [
   { name: 'get_backlinks', mode: 'isolated', args: { slug: 'people/beta-person' } },
   { name: 'traverse_graph', mode: 'isolated', args: { slug: 'notes/beta-note', depth: 2 } },
   { name: 'get_timeline', mode: 'isolated', args: { slug: 'people/beta-person' } },
+  { name: 'find_conflicts', mode: 'isolated', args: { slug: 'people/beta-person' },
+    controlSees: r => (r as { found?: boolean }).found === true,
+    expectScoped: r => { expect((r as { found?: boolean; entity?: unknown }).found).toBe(false); expect((r as { entity?: unknown }).entity).toBeNull(); } },
+  { name: 'entity_timeline', mode: 'isolated', args: { slug: 'people/beta-person' },
+    controlSees: r => (r as { found?: boolean }).found === true,
+    expectScoped: r => { expect((r as { found?: boolean }).found).toBe(false); expect((r as { events?: unknown[] }).events).toEqual([]); } },
   { name: 'get_versions', mode: 'isolated', args: { slug: 'notes/beta-note' } },
   { name: 'get_raw_data', mode: 'isolated', args: { slug: 'notes/beta-note' } },
   { name: 'resolve_slugs', mode: 'isolated', args: { partial: 'beta' } },
@@ -191,6 +199,7 @@ const MATRIX: Row[] = [
   { name: 'whois', mode: 'isolated', args: { query: 'BETAMARKER Person' },
     controlSees: r => leakToken((r as any).matches) !== null,
     expectScoped: r => { expect(leakToken((r as any).matches)).toBeNull(); } },
+  { name: 'known_names', mode: 'skip', reason: 'refuses known_names_not_granted without owner access or the known_names scope, which this harness context lacks; grant bounds, a scalar pin and the remote read policy are pinned in test/known-names.test.ts and test/e2e/known-names.test.ts' },
   { name: 'get_chunks', mode: 'isolated', args: { slug: 'notes/beta-note' } },
   { name: 'get_ingest_log', mode: 'isolated', args: { limit: 50 } },
   { name: 'find_orphans', mode: 'isolated', args: {} },
@@ -238,14 +247,6 @@ const MATRIX: Row[] = [
   { name: 'schema_stats', mode: 'isolated', args: {} },
   { name: 'schema_review_orphans', mode: 'isolated', args: { limit: 50 } },
 
-  // Code-intel — focused scoping suites own these (A13 + code-intel e2e);
-  // the code-index fixture pipeline is too heavy to duplicate here.
-  { name: 'code_callers', mode: 'skip', reason: 'scoping pinned in code-intel-mcp-ops e2e' },
-  { name: 'code_callees', mode: 'skip', reason: 'scoping pinned in code-intel-mcp-ops e2e' },
-  { name: 'code_def', mode: 'skip', reason: 'A13 code-intel-source-scope suite owns it' },
-  { name: 'code_refs', mode: 'skip', reason: 'A13 code-intel-source-scope suite owns it' },
-  { name: 'code_blast', mode: 'skip', reason: 'A13 suite owns it (resolveCodeIntelScope fence)' },
-  { name: 'code_flow', mode: 'skip', reason: 'A13 suite owns it (resolveCodeIntelScope fence)' },
 ];
 
 // ─── Fixture ───────────────────────────────────────────────────────────────

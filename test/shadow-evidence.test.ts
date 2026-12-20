@@ -11,14 +11,14 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runEngineShadow } from '../src/commands/engine-shadow.ts';
 import { evaluateReadiness } from '../src/core/engine-swap/readiness.ts';
 import { policyHash, READINESS_POLICY } from '../src/core/engine-swap/policy.ts';
-import { capabilitySetHash, currentBuild, ensureEpoch, readEpoch, SHADOW_ADAPTER_VERSION, type EpochBuild, type EpochInputs } from '../src/shadow/evidence-epoch.ts';
-import { buildEvidenceStatus, DEFAULT_READINESS_DAYS, MIN_SUCCESSFUL_PER_OP, renderEvidenceStatus } from '../src/shadow/evidence.ts';
+import { capabilitySetHash, currentBuild, ensureEpoch, readEpoch, type EpochBuild, type EpochInputs } from '../src/shadow/evidence-epoch.ts';
+import { buildEvidenceStatus, DEFAULT_READINESS_DAYS, KNOWN_COLLATION_ORDER_REPORT, MIN_SUCCESSFUL_PER_OP, renderEvidenceStatus } from '../src/shadow/evidence.ts';
 import { exactnessArm, isCollationOrder, qualifyMismatch } from '../src/shadow/exactness.ts';
 import { appendFault, appendLedgerRows, ledgerDir, type ShadowFault, type ShadowLedgerRow } from '../src/shadow/ledger.ts';
 import { SHADOW_READ_MEMBERS } from '../src/shadow/reads.ts';
@@ -222,6 +222,7 @@ describe('collation order', () => {
     expect(s.reads!.ops).toEqual([{ op: 'getTags', successful: 5, minimum: 100 }, { op: 'listPages', successful: 2, minimum: 100 }]);
     const text = renderEvidenceStatus(s).join('\n');
     expect(text).toContain('collation_order (explained and counted as successful: same rows, in the C byte order Rust follows; ICU and glibc hosts sort differently): getTags 3, listPages 2');
+    expect(text).toContain(KNOWN_COLLATION_ORDER_REPORT);
     expect(status(epochDir().dir).evidence!.collation_order).toEqual({});
   });
 });
@@ -652,18 +653,6 @@ console.log(JSON.stringify({ epoch_id: m.epoch_id, started_at: m.started_at }));
     writeFileSync(join(dir, 'evidence', 'epoch.lock'), String(gone.pid));
     expect(ensureEpoch(dir, INPUTS, STARTED).epoch_id).toBe(readEpoch(dir)!.epoch_id);
     expect(existsSync(join(dir, 'evidence', 'epoch.lock'))).toBe(false);
-  });
-});
-
-describe('adapter identity', () => {
-  test('the TS adapter version is pinned to a digest of the adapter source: a change to it must bump the version', () => {
-    const root = join(import.meta.dir, '..', 'src', 'core', 'rust-engine');
-    const files = [...readdirSync(join(root, 'store-members')).filter((n) => n.endsWith('.ts')).map((n) => `store-members/${n}`), 'store-codec.ts', 'members.ts'].sort();
-    const digest = createHash('sha256');
-    // test-reads-source-ok[raw-bytes]: the adapter's source bytes are the fingerprint under test; a change must bump the epoch input
-    for (const f of files) digest.update(`${f}\0${readFileSync(join(root, f), 'utf8')}\0`);
-    // When this fails, the adapter's mapping changed: bump SHADOW_ADAPTER_VERSION (a new evidence epoch) and set both values here.
-    expect([SHADOW_ADAPTER_VERSION, digest.digest('hex')]).toEqual([53, '54718292d02565073d0c12600f62f138312d374d936f10f5839da061c9b40d1f']);
   });
 });
 

@@ -11,6 +11,7 @@ import { invalidParam } from './op-fix.ts';
 import { parseLimit, type PolicyLimit } from '../policy/fence.ts';
 import { callerScopes, checkPolicy, describePolicy } from '../policy/check.ts';
 import { ledgerReader, usageLookup } from '../ledger/store.ts';
+import { appliesRemoteReadPolicy } from '../search/private-visibility.ts';
 
 /** The ops a skill asks about when it names none: the agent-platform verbs. */
 export const AGENT_PLATFORM_OPS = ['policy_check', 'agent_policy', 'capabilities'] as const;
@@ -46,7 +47,7 @@ const policy_check: Operation = {
     if (!isAgentVerb(p.verb)) throw invalidParam(ctx, 'policy_check', 'verb', `verb must be one of ${AGENT_VERBS.join(', ')}.`, { choices: AGENT_VERBS });
     if (p.to !== undefined && !isRecipientClass(p.to)) throw invalidParam(ctx, 'policy_check', 'to', 'to must be self, household, known or new.', { choices: RECIPIENT_CLASSES });
     const merchant = typeof p.merchant === 'string' && p.merchant.trim() ? p.merchant.trim().slice(0, 200) : undefined;
-    const remote = ctx.remote !== false;
+    const remote = appliesRemoteReadPolicy(ctx.remote);
     return checkPolicy(ctx.engine, { verb: p.verb, amount: amountParam(ctx, p), merchant, to: p.to as never }, callerScopes(remote), { usage: usageLookup(ctx.engine, ledgerReader(remote, ctx), new Date()) });
   },
 };
@@ -61,7 +62,21 @@ const agent_policy: Operation = {
   outputRedaction: { exempt: 'the owner-approved rules written for agents to read, as rows; never the page' },
   cliHints: { name: 'agent-policy', hidden: true },
   annotations: { title: 'agent_policy', readOnlyHint: true },
-  handler: async (ctx: OperationContext) => describePolicy(ctx.engine, callerScopes(ctx.remote !== false)),
+  handler: async (ctx: OperationContext) => describePolicy(ctx.engine, callerScopes(appliesRemoteReadPolicy(ctx.remote))),
+};
+
+const policy_snapshot: Operation = {
+  name: 'policy_snapshot',
+  description: 'The served-policy snapshot a harness policy hook reads (served.json): the rules, enforcement mode and tool map that apply to you, for a client with no local brain.',
+  params: {},
+  scope: 'read',
+  mutating: false,
+  idempotent: true,
+  outputRedaction: { exempt: 'the owner-approved rules, mode and tool map, projected to the scopes this caller may read; never the policy page' },
+  cliHints: { name: 'policy-snapshot', hidden: true },
+  annotations: { title: 'policy_snapshot', readOnlyHint: true },
+  // R2-F: projected before it leaves the host, so a member's copy never carries the owner's rules.
+  handler: async (ctx: OperationContext) => (await import('../policy/served.ts')).buildServedSnapshot(ctx.engine, { scopes: callerScopes(appliesRemoteReadPolicy(ctx.remote)) }),
 };
 
 type CapabilityReason = 'unsupported_build' | 'hidden_listing' | 'surface_ceiling' | 'blocked_grant';
@@ -79,6 +94,7 @@ const capabilities: Operation = {
   idempotent: true,
   agentCallable: true,
   outputRedaction: 'no_stored_text',
+  cliHints: { name: 'capabilities' },
   annotations: { title: 'capabilities (what this connection can call)', readOnlyHint: true },
   handler: async (ctx: OperationContext, p) => {
     const wanted = Array.isArray(p.ops) && p.ops.length ? [...new Set(p.ops.map(String))].slice(0, MAX_PROBE_OPS) : [...AGENT_PLATFORM_OPS];
@@ -143,4 +159,4 @@ const capabilities: Operation = {
   },
 };
 
-export const policyOperations: Operation[] = [policy_check, agent_policy, capabilities];
+export const policyOperations: Operation[] = [policy_check, agent_policy, policy_snapshot, capabilities];

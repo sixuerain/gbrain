@@ -12,6 +12,7 @@ import { invalidParam } from './op-fix.ts';
 import { parseLimit } from '../policy/fence.ts';
 import { ACTION_STATUSES, APPROVERS, SAVED_PERIODS } from '../ledger/action.ts';
 import { decodeEntriesCursor, getLedgerAction, ledgerReader, ledgerReport, listLedgerEntries, logAction, parseSince, policyReserve, type LogActionInput } from '../ledger/store.ts';
+import { appliesRemoteReadPolicy } from '../search/private-visibility.ts';
 
 const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
 const num = (v: unknown) => (typeof v === 'number' ? v : undefined);
@@ -23,7 +24,7 @@ function verbOf(ctx: OperationContext, tool: string, v: unknown) {
 
 const log_action: Operation = {
   name: 'log_action',
-  description: 'After you act for the user outside this brain (send, spend, cancel...), record it. An amount needs evidence (a page slug showing it) or estimated: true. action_id settles a policy_reserve hold. Retry with the same request_id.',
+  description: 'Record an outside action (send, spend, cancel...). Amounts need evidence (page slug) or estimated: true. action_id settles a policy_reserve hold. Retry with same request_id.',
   params: {
     verb: { type: 'string', required: true, enum: [...AGENT_VERBS], description: 'The outside action.' },
     summary: { type: 'string', description: 'What was done (≤200 chars; required when new).' },
@@ -32,20 +33,21 @@ const log_action: Operation = {
     counterparty: { type: 'string', description: 'Merchant, service or person.' },
     harness: { type: 'string', description: 'The agent or harness that acted.', fullSurfaceOnly: true },
     at: { type: 'string', description: 'When it happened (ISO time; default now).', fullSurfaceOnly: true },
-    currency: { type: 'string', description: 'Three-letter code for spent or saved.' },
+    currency: { type: 'string', description: 'ISO code for spent/saved.' },
     spent: { type: 'number', description: 'Money spent.' },
     saved: { type: 'number', description: 'Money saved, with saved_period.' },
     saved_period: { type: 'string', enum: [...SAVED_PERIODS], description: 'Never annualized.' },
-    estimated: { type: 'boolean', description: 'The amount is an estimate.' },
-    minutes_saved: { type: 'number', description: 'Minutes saved; an estimate until the user confirms it.' },
+    estimated: { type: 'boolean', description: 'Amount is estimated.' },
+    minutes_saved: { type: 'number', description: 'Minutes saved (estimate until confirmed).' },
     evidence: { type: 'array', items: { type: 'object', properties: { ref: { type: 'string' }, note: { type: 'string' } } }, description: 'Page slugs (evidence when readable) or URLs.' },
     approval_by: { type: 'string', enum: [...APPROVERS], description: 'Who approved it: owner, policy or none.', fullSurfaceOnly: true },
     approval_rule: { type: 'string', description: 'The policy rule id that allowed it.', fullSurfaceOnly: true },
     policy_revision: { type: 'string', description: 'The policy revision policy_check returned.', fullSurfaceOnly: true },
     cost_usd: { type: 'number', description: 'What the agent run cost, as reported by the harness.', fullSurfaceOnly: true },
     supersedes: { type: 'string', description: 'The action_id this entry corrects.', fullSurfaceOnly: true },
-    action_id: { type: 'string', description: 'An action you logged or reserved, to move on.' },
-    request_id: { type: 'string', description: 'A UUID; reuse it only to replay the same call.' },
+    tool_use_id: { type: 'string', description: 'The harness tool call this records; a done record replaces what gbrain\'s policy hook recorded for that call and counts at least the amount the hook held.', fullSurfaceOnly: true },
+    action_id: { type: 'string', description: 'Logged or reserved action_id.' },
+    request_id: { type: 'string', description: 'UUID; reuse only to replay.' },
     owner_only: { type: 'boolean', description: 'Readable by the owner member only.', fullSurfaceOnly: true },
   },
   callShape: '{"verb":"cancel","summary":"Cancelled the acme-example trial","counterparty":"acme-example","saved":12,"currency":"USD","saved_period":"monthly","evidence":[{"ref":"inbox/acme-example-cancel"}],"request_id":"<uuid>"}',
@@ -54,7 +56,7 @@ const log_action: Operation = {
   idempotent: true,
   outputRedaction: { exempt: 'derived ledger fields (action id, status, claim basis, which evidence refs resolved); no page text' },
   cliHints: { name: 'log-action', hidden: true },
-  annotations: { title: 'log_action (action ledger)' },
+  annotations: { title: 'log_action (action ledger)', destructiveHint: true },
   handler: async (ctx, p) => {
     const verb = verbOf(ctx, 'log_action', p.verb);
     if (ctx.dryRun) return { dry_run: true, action: 'log_action', verb };
@@ -65,6 +67,7 @@ const log_action: Operation = {
       saved_period: p.saved_period as LogActionInput['saved_period'], estimated: typeof p.estimated === 'boolean' ? p.estimated : undefined,
       minutes_saved: num(p.minutes_saved), evidence, approval_by: p.approval_by as LogActionInput['approval_by'], approval_rule: str(p.approval_rule),
       policy_revision: str(p.policy_revision), cost_usd: num(p.cost_usd), supersedes: str(p.supersedes), action_id: str(p.action_id), request_id: str(p.request_id),
+      tool_use_id: str(p.tool_use_id)?.slice(0, 200),
       ...(p.owner_only === true ? { owner_only: true } : {}),
     });
   },
@@ -89,7 +92,7 @@ const ledger: Operation = {
     const since = parseSince(p.since, now);
     if (!since) throw invalidParam(ctx, 'ledger', 'since', 'since must be a number of days like 30d, or an ISO date.', { example: '30d' });
     if (p.verb !== undefined) verbOf(ctx, 'ledger', p.verb);
-    return ledgerReport(ctx.engine, ledgerReader(ctx.remote !== false, ctx), { since, until: new Date(now.getTime() + 1), verb: p.verb as never, counterparty: str(p.counterparty) }, now);
+    return ledgerReport(ctx.engine, ledgerReader(appliesRemoteReadPolicy(ctx.remote), ctx), { since, until: new Date(now.getTime() + 1), verb: p.verb as never, counterparty: str(p.counterparty) }, now);
   },
 };
 
@@ -107,6 +110,7 @@ const policy_reserve: Operation = {
     harness: { type: 'string', description: 'The agent or harness that will act.' },
     request_id: { type: 'string', description: 'A UUID; reuse it only to replay the same call.' },
     owner_only: { type: 'boolean', description: 'Label the hold readable by the owner member only.' },
+    dispatch: { type: 'boolean', description: 'You act right after this answer: the hold counts until log_action settles it, never expiring, so a lost result never leaves the budget.' },
   },
   callShape: '{"verb":"spend","amount":40,"currency":"USD","merchant":"acme-example","summary":"Reorder printer ink","request_id":"<uuid>"}',
   scope: 'write',
@@ -114,7 +118,7 @@ const policy_reserve: Operation = {
   idempotent: true,
   outputRedaction: { exempt: 'derived decision and budget fields from the owner-approved policy and the caller\'s readable actions; no page text' },
   cliHints: { name: 'policy-reserve', hidden: true },
-  annotations: { title: 'policy_reserve (budget hold)' },
+  annotations: { title: 'policy_reserve (budget hold)', destructiveHint: false },
   handler: async (ctx, p) => {
     const verb = verbOf(ctx, 'policy_reserve', p.verb);
     const amount = typeof p.amount === 'number' ? parseLimit(`${p.amount} ${typeof p.currency === 'string' ? p.currency : ''}`) : null;
@@ -123,7 +127,7 @@ const policy_reserve: Operation = {
     const summary = str(p.summary);
     if (!summary) throw invalidParam(ctx, 'policy_reserve', 'summary', 'summary is required.', { example: 'Reorder printer ink' });
     if (ctx.dryRun) return { dry_run: true, action: 'policy_reserve', verb };
-    return policyReserve(ctx, { verb, amount, summary, merchant: str(p.merchant)?.slice(0, 200), to: p.to as never, purpose: p.purpose as never, harness: str(p.harness), request_id: str(p.request_id), ...(p.owner_only === true ? { owner_only: true } : {}) });
+    return policyReserve(ctx, { verb, amount, summary, merchant: str(p.merchant)?.slice(0, 200), to: p.to as never, purpose: p.purpose as never, harness: str(p.harness), request_id: str(p.request_id), ...(p.owner_only === true ? { owner_only: true } : {}), ...(p.dispatch === true ? { dispatch: true } : {}) });
   },
 };
 
@@ -179,7 +183,7 @@ const ledger_entries: Operation = {
     if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > ENTRIES_MAX) throw invalidParam(ctx, 'ledger_entries', 'limit', `limit must be a whole number from 1 to ${ENTRIES_MAX}.`, { example: 50 });
     const cursor = str(p.cursor);
     if (cursor && !decodeEntriesCursor(cursor)) throw invalidParam(ctx, 'ledger_entries', 'cursor', 'cursor must be the next_cursor a previous ledger_entries call returned.', { example: '<next_cursor>' });
-    return listLedgerEntries(ctx.engine, ledgerReader(ctx.remote !== false, ctx), { since, until: new Date(now.getTime() + 1), verb: p.verb as never, status: p.status as never,
+    return listLedgerEntries(ctx.engine, ledgerReader(appliesRemoteReadPolicy(ctx.remote), ctx), { since, until: new Date(now.getTime() + 1), verb: p.verb as never, status: p.status as never,
       counterparty: str(p.counterparty), harness: str(p.harness), limit, cursor });
   },
 };

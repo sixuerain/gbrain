@@ -67,8 +67,16 @@
       "cliOnlyWithoutHandler": [],
       "handlerNotInCliOnly": [],
       "refuseHintNeverReached": [
+        "agent",
+        "book-mirror",
+        "brainstorm",
+        "calibration",
         "connectors",
-        "recall"
+        "conversation-parser",
+        "extraction-review",
+        "import",
+        "lsd",
+        "models"
       ],
       "refusedNotInCliOnly": [],
       "refusedWithoutHint": [
@@ -81,6 +89,7 @@
         "dedupe",
         "diag",
         "edge-proposals",
+        "episodes",
         "feedback",
         "guests",
         "household",
@@ -163,6 +172,7 @@
         "embeddings",
         "engine",
         "enrich",
+        "episodes",
         "errors",
         "eval",
         "export",
@@ -224,6 +234,7 @@
         "reindex-frontmatter",
         "reindex-search-vector",
         "reinit-pglite",
+        "relay",
         "remote",
         "repair",
         "repair-jsonb",
@@ -244,6 +255,7 @@
         "skillopt",
         "skillpack",
         "skillpack-check",
+        "skills-loop",
         "smoke-test",
         "sources",
         "status",
@@ -256,11 +268,13 @@
         "transcripts",
         "trust",
         "upgrade",
+        "usage",
         "value",
         "waiting",
         "wakeshift",
         "watch",
-        "whoknows"
+        "whoknows",
+        "works"
       ],
       "CLI_ONLY_SELF_HELP": [
         "access",
@@ -303,6 +317,7 @@
         "embeddings",
         "engine",
         "enrich",
+        "episodes",
         "errors",
         "eval",
         "export",
@@ -354,6 +369,7 @@
         "recall",
         "reindex",
         "reinit-pglite",
+        "relay",
         "remote",
         "repair",
         "resolvers",
@@ -370,6 +386,7 @@
         "skillopt",
         "skillpack",
         "skillpack-check",
+        "skills-loop",
         "sources",
         "storage",
         "sweep",
@@ -380,11 +397,13 @@
         "transcripts",
         "trust",
         "upgrade",
+        "usage",
         "value",
         "waiting",
         "wakeshift",
         "watch",
-        "whoknows"
+        "whoknows",
+        "works"
       ],
       "SELF_HELP_WITHOUT_ENGINE": [
         "access",
@@ -441,19 +460,24 @@
         "value",
         "wakeshift",
         "watch",
-        "whoknows"
+        "whoknows",
+        "works"
       ],
       "STARTUP_HOOK_SKIP_COMMANDS": [
         "bundled-skill",
         "check-update",
+        "episodes",
         "git",
         "hook",
         "post-upgrade",
+        "relay",
         "self-upgrade",
         "skill-resolver",
+        "skills-loop",
         "telemetry",
         "trust",
-        "upgrade"
+        "upgrade",
+        "usage"
       ],
       "THIN_CLIENT_REFUSED_COMMANDS": [
         "access",
@@ -479,6 +503,7 @@
         "embed",
         "embeddings",
         "enrich",
+        "episodes",
         "eval",
         "export",
         "extract",
@@ -517,12 +542,17 @@
         "trust",
         "value",
         "wakeshift",
-        "watch"
+        "watch",
+        "works"
       ],
       "THIN_CLIENT_REFUSE_HINTS": [
         "advisor",
+        "agent",
         "apply-migrations",
+        "book-mirror",
+        "brainstorm",
         "cache",
+        "calibration",
         "call",
         "code-callees",
         "code-callers",
@@ -531,6 +561,7 @@
         "compile-context",
         "config",
         "connectors",
+        "conversation-parser",
         "decide",
         "dream",
         "embed",
@@ -540,17 +571,20 @@
         "export",
         "extract",
         "extract-conversation-facts",
+        "extraction-review",
         "facts",
         "files",
+        "import",
         "integrity",
         "jobs",
+        "lsd",
         "migrate",
+        "models",
         "orphans",
         "pages",
         "pricing",
         "projections",
         "quarantine",
-        "recall",
         "repair",
         "repair-jsonb",
         "retrieval-upgrade",
@@ -562,7 +596,8 @@
         "sync",
         "takes",
         "transcripts",
-        "wakeshift"
+        "wakeshift",
+        "works"
       ]
     }
   },

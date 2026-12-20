@@ -14,22 +14,28 @@
  * lock, makes this engine a client of that owner: its data members then run on the owner, and the members that need a
  * transaction refuse (owner-ipc/routes.ts). A client never opens the store.
  */
+import { bindRelationshipRefreshRoot } from './rust-engine/relationship-refresh.ts';
+import { bindStoreNativeRoot } from './rust-engine/store-members/private-provenance.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { BrainEngine, TransactionOptions } from './engine.ts';
+import { ENGINE_ROOT } from './engine-root.ts';
 import type { Capability, EngineCapabilities } from './engine-capabilities.ts';
 import type { EngineConfig } from './types.ts';
 import { capabilityMissing } from './rust-engine/errors.ts';
+import { requireUtcSession } from './rust-engine/session-zone.ts';
 import { opError } from './ops/contract.ts';
 import { transactionAborted } from './postgres-engine/transaction-abort.ts';
 import { RUST_ENGINE_MEMBERS } from './rust-engine/members.ts';
 import { isReadMember, SELF_ADMITTED_MEMBERS as SELF_ADMITTED } from './rust-engine/member-access.ts';
-import { openRustStore, type RustStore, type StoreBrain } from './rust-engine/store.ts';
-import { mapStoreError } from './rust-engine/store-errors.ts';
+import { openRustStore, storedSeedIdAt, type RustStore, type StoreBrain } from './rust-engine/store.ts';
+import { isAbortedTransaction, mapStoreError, storeErrorCode } from './rust-engine/store-errors.ts';
 import { runServedCall } from './rust-engine/clone-calls.ts';
+import { markSchemaInitialised, schemaInitialised } from './rust-engine/store-members/common.ts';
 import { STORE_MEMBERS } from './rust-engine/store-members/index.ts';
 import { servedCapabilities } from './rust-engine/store-capabilities.ts';
 import { electOwner, type OwnerRole } from './rust-engine/owner-ipc/election.ts';
 import { callEndCheck, installOwnerClient, untilCallEnds } from './rust-engine/owner-ipc/client.ts';
+import { snapshotArrayArgs } from './rust-engine/call-snapshot.ts';
 import { ownerWholeOperations } from './rust-engine/owner-ipc/owner-ops.ts';
 import type { OwnerServerStats } from './rust-engine/owner-ipc/server.ts';
 
@@ -84,6 +90,21 @@ export interface OpenRustEngineOptions {
   databasePath: string;
   /** How long `connect` waits to become the owner or reach it (owner-ipc/election.ts); tests shorten it. */
   ownerWaitMs?: number;
+  /**
+   * Runs before EVERY election this engine starts: the first `connect` and each takeover after the owner went away. It
+   * returns the release the engine calls once that election and the store open it led to have ended. A throw refuses the
+   * open: nothing is elected, created or opened, and the call that started the election fails with that error. The shadow
+   * child uses it to keep its opens inside the store admission lock (shadow/store-admission.ts).
+   */
+  admit?: () => Promise<() => void>;
+  /**
+   * Runs once an election has decided this engine's role, while `admit`'s release is still held. As the owner it is handed the open
+   * store; as a client of another process's owner it is handed `null`, since the store is that process's and this engine cannot
+   * read it. A throw refuses the open the same way a refused `admit` does: an owner's store is closed, a client's connection is
+   * dropped, and the engine is left with no store and no owner. The shadow child uses it to hold a store to the seed its `seed.json`
+   * names, and to refuse an owner it cannot verify (shadow/store-admission.ts `storeGuard`).
+   */
+  verifyStore?: (store: Pick<RustStore, 'storedSeedId'> | null) => Promise<void>;
 }
 
 /**
@@ -108,6 +129,8 @@ export interface RustTransactionScope {
   pendingChildren: number;
   /** The attribution and source-scope settings applied in it (store-members/transactions.ts); trust ones live in the store. */
   readonly settings: Map<string, string>;
+  /** Settles once every settings call made on it so far has (store-members/transactions.ts), so they take effect in order. */
+  settingsTail?: Promise<unknown>;
 }
 
 /** An open transaction as the writer gate holds it (RustEngine `_writer`). */
@@ -190,6 +213,8 @@ export class RustEngine implements BrainEngine {
   /** True from the first synchronous step of `disconnect()`, which also captures the stop hooks: no work that needs a hook may start after it. */
   get disconnecting(): boolean { return this._disconnecting > 0; }
   private readonly _ownerWaitMs: number | undefined;
+  private readonly _openAdmission: (() => Promise<() => void>) | undefined;
+  private readonly _verifyStore: ((store: Pick<RustStore, 'storedSeedId'> | null) => Promise<void>) | undefined;
   private _owner: OwnerRole | null = null;
   private _leaveOwner: (() => void) | null = null;
   /** Set on a transaction-bound clone (store-members/transactions.ts); null on the engine itself. */
@@ -232,10 +257,14 @@ export class RustEngine implements BrainEngine {
   private _reservations = 0;
   private _reservationChanged: { promise: Promise<void>; resolve: () => void } | null = null;
 
+  readonly [ENGINE_ROOT]: object = this;
+
   constructor(opts: OpenRustEngineOptions) {
     this.addon = opts.addon;
     this.databasePath = opts.databasePath;
     this._ownerWaitMs = opts.ownerWaitMs;
+    this._openAdmission = opts.admit;
+    this._verifyStore = opts.verifyStore;
   }
 
   /** True between `connect()` and `disconnect()`. */
@@ -255,6 +284,7 @@ export class RustEngine implements BrainEngine {
    * `engine_closed` instead of resolving into an engine that was told to close.
    */
   async connect(config: EngineConfig): Promise<void> {
+    requireUtcSession(config);
     this._savedConfig = config;
     if (this._connected) return;
     await this._electOnce();
@@ -286,7 +316,13 @@ export class RustEngine implements BrainEngine {
     return current && this._connected && !this._disconnecting ? this._electOnce() : Promise.resolve();
   }
 
+  /** Every election goes through the admission hook first (`OpenRustEngineOptions.admit`), and lets it go when the open has ended. */
   private async _open(generation: number): Promise<void> {
+    const release = await this._openAdmission?.();
+    try { await this._openAdmitted(generation); } finally { release?.(); }
+  }
+
+  private async _openAdmitted(generation: number): Promise<void> {
     const abandoned = () => mapStoreError({ code: 'store_closed' }, { member: 'connect' });
     const role = await electOwner(this as unknown as BrainEngine, this.databasePath, {
       wholeOperations: ownerWholeOperations(),
@@ -294,6 +330,14 @@ export class RustEngine implements BrainEngine {
       ...(this._ownerWaitMs !== undefined ? { waitMs: this._ownerWaitMs } : {}),
     });
     if (generation !== this._generation) { await leaveRole(role); throw abandoned(); }
+    if (role.role === 'client' && this._verifyStore) {
+      // The owner's store is not this engine's to read, so nothing here shows it is the right one: the join is refused before
+      // the engine takes the connection, and a takeover that is refused keeps the members it had.
+      try { await this._verifyStore(null); } catch (refusal) {
+        await leaveRole(role);
+        throw refusal;
+      }
+    }
     // A takeover keeps the members of the owner that went away until this election is decided, then replaces them.
     const prior = this._leaveOwner;
     this._leaveOwner = null;
@@ -318,7 +362,7 @@ export class RustEngine implements BrainEngine {
     try {
       let store: RustStore;
       try {
-        store = await openRustStore(this.addon, this.databasePath);
+        store = await this._openVerified();
       } catch (error) {
         if (this._owner === role) this._owner = null;
         this._connected = false;
@@ -340,6 +384,40 @@ export class RustEngine implements BrainEngine {
       storeSettled();
       if (this._storeReady === storeReady) this._storeReady = null;
     }
+  }
+
+  /**
+   * Opens the store, and with a store hook shows it is the right one BEFORE anything is written to it: a store that holds a seed
+   * record is moved to the seeded-store number by a writable open. The hook first asks a read-only open which seed the store
+   * holds (`storedSeedIdAt`, which writes no record; a record file a crash left open gets redb's own recovery first), so a
+   * refused store keeps every record and its format. Only when that read-only open cannot run (an addon without it, a store
+   * another handle holds, a short I/O error) does the first ask go through a writable open that keeps the format number
+   * (`keepSeedFormat`): it is `rust_store_locked` while the other handle holds the store, and it refuses a store of an older build
+   * (`format_upgrade_refused`) rather than upgrade it. When the read-only open failed for a reason that may pass (the store was
+   * held, or a short I/O error), that refusal becomes `rust_store_locked`: the store is not shown to be the wrong one, and the next
+   * ask reads the seed read-only. A read-only open that failed on the store itself (damaged, an unknown format) and an addon
+   * without the read-only open leave `format_upgrade_refused` a refusal, so a damaged store is not retried on every heartbeat. A store that is accepted is opened the usual way
+   * (which makes the move) and asked once more, since the same admission still holds the lock and the store directory.
+   */
+  private async _openVerified(): Promise<RustStore> {
+    const verify = this._verifyStore;
+    if (!verify) return openRustStore(this.addon, this.databasePath);
+    const opened = (store: RustStore): Promise<RustStore> => verify(store).then(() => store, async (refusal) => {
+      // silent-read-ok: a failed close of the refused store must not hide the refusal that is rethrown next
+      await store.close().catch(() => undefined);
+      throw refusal;
+    });
+    const held = await storedSeedIdAt(this.addon, this.databasePath);
+    if (held.read) await verify({ storedSeedId: async () => held.seedId });
+    else {
+      const kept = await openRustStore(this.addon, this.databasePath, { keepSeedFormat: true }).catch((error: unknown) => {
+        throw held.transient && storeErrorCode(error) === 'format_upgrade_refused'
+          ? mapStoreError(Object.assign(new Error('the read-only ask of the store seed failed, so this refusal is not final'), { code: 'store_locked' }), { member: 'connect' })
+          : error;
+      });
+      await (await opened(kept)).close();
+    }
+    return opened(await openRustStore(this.addon, this.databasePath));
   }
 
   async disconnect(): Promise<void> {
@@ -621,6 +699,11 @@ export class RustEngine implements BrainEngine {
     const { Pool, Brain } = this.addon as { Pool: new (threads: number) => { shutdown(waitMs: number): Promise<unknown> }; Brain: new (pool: unknown) => StoreBrain };
     this._txPool ??= new Pool(TRANSACTION_POOL_THREADS);
     const brain = new Brain(this._txPool);
+    if (schemaInitialised(rootBrain)) markSchemaInitialised(brain);
+    bindRelationshipRefreshRoot(brain, rootBrain);
+    // The transaction's brain shares the root's native-or-seeded flags (private-provenance.ts): a seed transition
+    // on the root store flips every open transaction's answer with it, never just the root's.
+    bindStoreNativeRoot(brain, rootBrain);
     const scope: RustTransactionScope = { root: this, brain, live: true, ended: false, pendingChildren: 0, settings: new Map() };
     const release = (): void => {
       if (this._writer?.scope === scope) this._writer = null;
@@ -648,6 +731,9 @@ export class RustEngine implements BrainEngine {
         // A nested transaction that failed and could not be rolled back alone, or whose release was refused, leaves its
         // writes in this one: it rolls back (the catch below) instead of committing them.
         if (scope.savepointRollbackFailed !== undefined) {
+          // A panic inside the nested transaction left the whole transaction rollback-only, so its savepoint could not
+          // be rolled back alone: the caller gets the aborted error every later call gets, not this one.
+          await Promise.resolve().then(() => brain.checkTransaction()).catch((error: unknown) => { if (isAbortedTransaction(error)) throw mapStoreError(error, { member: 'transaction' }); });
           throw opError('internal_error', 'A nested transaction failed and its writes could not be rolled back on their own, so the whole transaction was rolled back; nothing was written.',
             'Let every nested transaction(fn) finish before its parent ends, then retry.', { reason: 'savepoint_rollback_failed', detail: 'member=transaction' });
         }
@@ -791,7 +877,16 @@ for (const [member, impl] of Object.entries(STORE_MEMBERS)) {
     configurable: true,
     writable: true,
     enumerable: false,
-    value: function served(this: RustEngine, ...args: unknown[]): Promise<unknown> {
+    value: function served(this: RustEngine, ...callArgs: unknown[]): Promise<unknown> {
+      // A settings call keeps the names and values it was given: the caller may reuse its arrays while the call waits
+      // for admission or its turn, so they are copied here, before the first await. A copy that fails (an array the
+      // caller revoked) ends the call as a rejection, as every other failure of a served member does, not as a throw.
+      let args: unknown[];
+      try {
+        args = snapshotArrayArgs(member, callArgs);
+      } catch (error) {
+        return Promise.reject(error);
+      }
       // On a transaction-bound clone the call keeps its order with the clone's nested transactions (clone-calls.ts).
       const run = () => runServedCall(this, member, async () => {
         const store = this.openStoreIfOpen(member) ?? await this.storeFor(member, args);
